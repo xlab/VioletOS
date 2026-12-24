@@ -21,6 +21,18 @@ source association visible. This is integrity and provenance metadata from the
 publisher, rather than a proof that a compiled binary was reproducibly built from
 its tagged source or independently reviewed.
 
+## Apps that need a Mac
+
+Some releases are only a remote screen: the program shows an application that runs
+on the owner's Mac under Violet Apps, and asks for the address of that Mac. This
+branch is for a phone in a web page, which has no Mac beside it. Get and Update
+therefore look into the downloaded program, pass over such a release and take the
+newest older one that runs on the phone itself; the Store then says which version
+it installed and why. An installed program of this kind may be replaced by an older
+one. A version chosen in the list of versions is refused if it needs a Mac, and so
+is an app without any other release. `needs_mac` in `github.rs` recognizes these
+programs by the words on their first screen.
+
 ## Apps that require a fresh install
 
 An optional GitHub release asset called `violet-install.json` can restrict updates

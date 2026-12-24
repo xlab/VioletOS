@@ -687,7 +687,7 @@ impl Store {
                     self.downloading.insert(key, stage);
                 }
                 github::WorkerMsg::InstallDone(outcome) => match outcome {
-                    github::InstallOutcome::Ok { key, pkg_id, receipt_saved } => {
+                    github::InstallOutcome::Ok { key, pkg_id, receipt_saved, note } => {
                         // (9 Dec, night) one of your own applications: Home's hold menu then offers its
                         // Open source (hold.rs `rows_for` reads `fp.mineApps`)
                         if self.entries.iter().any(|e| e.key == key && e.mine()) {
@@ -715,7 +715,11 @@ impl Store {
                         }
                         self.message.clear();
                         self.rebuild_catalog();
-                        if !receipt_saved { self.tell("Installed; source receipt unavailable"); }
+                        if let Some(note) = note {
+                            self.tell(&note);
+                        } else if !receipt_saved {
+                            self.tell("Installed; source receipt unavailable");
+                        }
                     }
                     github::InstallOutcome::Uninstalled { key, pkg_id } => {
                         self.fetching.remove(&key);
@@ -3568,6 +3572,7 @@ mod tests {
             key: SHEET_KEY.into(),
             pkg_id: "hypernova".into(),
             receipt_saved: true,
+            note: None,
         }));
         assert!(s.poll_worker());
         assert!(!s.sheet_open);
@@ -3577,12 +3582,26 @@ mod tests {
     }
 
     #[test]
+    fn an_older_release_says_why_it_was_installed() {
+        let mut s = store();
+        for receipt_saved in [true, false] {
+            s.message.clear();
+            let _ = s.worker_tx.send(github::WorkerMsg::InstallDone(github::InstallOutcome::Ok {
+                key: "synth".into(), pkg_id: "synth".into(), receipt_saved,
+                note: Some("Newer needs a Mac; installed v1.0.0".into()),
+            }));
+            assert!(s.poll_worker());
+            assert_eq!(s.message, "Newer needs a Mac; installed v1.0.0");
+        }
+    }
+
+    #[test]
     fn installed_without_receipt_reports_success_and_missing_provenance() {
         let mut s = store();
         s.show_sheet();
         s.sheet_busy = true;
         let _ = s.worker_tx.send(github::WorkerMsg::InstallDone(github::InstallOutcome::Ok {
-            key: SHEET_KEY.into(), pkg_id: "hypernova".into(), receipt_saved: false,
+            key: SHEET_KEY.into(), pkg_id: "hypernova".into(), receipt_saved: false, note: None,
         }));
         assert!(s.poll_worker());
         assert!(!s.sheet_busy);

@@ -540,8 +540,8 @@ mod tests {
         ]"#);
         let prepare = |asset: &ReleaseAsset| {
             if asset.policy.is_some() {
-                parse_policy(b"{ malformed", "app", &digest)
-            } else { Ok(false) }
+                parse_policy(b"{ malformed", "app", &digest).map(Look::Take)
+            } else { Ok(Look::Take(false)) }
         };
         let choose = |updating, installed| select_release_asset(
             releases.as_bytes(), "app", TargetArch::Aarch64, updating, installed, prepare,
@@ -551,7 +551,7 @@ mod tests {
         // A transient outage must stop selection at the first candidate too.
         let mut attempted = Vec::new();
         let error = select_release_asset(releases.as_bytes(), "app", TargetArch::Aarch64,
-            true, Some("v2"), |asset| { attempted.push(asset.tag.clone()); Err::<(), _>("HTTP 503".into()) }).unwrap_err();
+            true, Some("v2"), |asset| { attempted.push(asset.tag.clone()); Err::<Look<()>, _>("HTTP 503".into()) }).unwrap_err();
         assert!(error.contains("HTTP 503") && error.contains("installed version kept"));
         assert_eq!(attempted, vec![Some("v4".into())]);
         assert!(choose(true, Some("v3")).unwrap_err().contains("installed version kept"));
@@ -563,12 +563,12 @@ mod tests {
             r#""browser_download_url":"https://example.com/v4.json","size":20,"digest":"sha256:invalid""#,
         );
         assert!(select_release_asset(bad_policy_digest.as_bytes(), "app", TargetArch::Aarch64,
-            false, None, |_| Ok(())).unwrap_err().contains("Could not verify release"));
+            false, None, |_| Ok(Look::Take(()))).unwrap_err().contains("Could not verify release"));
 
         // The valid fresh-only policy is an authorization denial, never a
         // malformed-candidate reason to select the previous replacement.
         let (selected, fresh_only) = select_release_asset(
-            releases.as_bytes(), "app", TargetArch::Aarch64, true, Some("v2"), |_| Ok(true),
+            releases.as_bytes(), "app", TargetArch::Aarch64, true, Some("v2"), |_| Ok(Look::Take(true)),
         ).unwrap().unwrap();
         assert_eq!(selected.tag.as_deref(), Some("v4"));
         assert!(guard_update(true, false, fresh_only).is_err());

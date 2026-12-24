@@ -97,6 +97,8 @@ pub enum InstallOutcome {
         key: String,
         pkg_id: String,
         receipt_saved: bool,
+        /// Why this is not the newest release, if it isn't.
+        note: Option<String>,
     },
     Uninstalled {
         key: String,
@@ -745,6 +747,21 @@ pub fn verify_elf(bytes: &[u8], arch: TargetArch) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The words on the first screen of the programs made with "Violet Apps". Such a
+/// program is only a remote screen: the application itself runs on the owner's Mac,
+/// and the phone shows its picture and sends the touches. A phone in a web page has
+/// no Mac beside it, so all the owner would ever see is the request for one.
+const MAC_SCREEN: &[u8] = b"Open Violet Apps on your Mac";
+
+// The Store has room for some forty letters.
+const NEEDS_MAC: &str = "This app only works with a Mac";
+const VERSION_NEEDS_MAC: &str = "This version needs a Mac; try an older one";
+
+/// Whether a program can do nothing without the owner's Mac.
+pub fn needs_mac(elf: &[u8]) -> bool {
+    elf.windows(MAC_SCREEN.len()).any(|words| words == MAC_SCREEN)
+}
+
 /// Append a `VMF1` manifest trailer after `program` (`body + len_u16_le + "VMF1"`),
 /// matching `runtime/open/policy.rs::envelope` and `tools/build_initfs.py`.
 pub fn wrap_vmf1(program: &[u8], manifest: &str) -> Option<Vec<u8>> {
@@ -904,25 +921,33 @@ pub fn pick_release_asset(
     pkg_id: &str,
     arch: TargetArch,
 ) -> Result<Option<ReleaseAsset>, String> {
-    select_release_asset(releases_json, pkg_id, arch, false, None, |_| Ok(()))
+    select_release_asset(releases_json, pkg_id, arch, false, None, |_| Ok(Look::Take(())))
         .map(|selected| selected.map(|(asset, ())| asset))
+}
+
+/// What a look into the program of a release says.
+enum Look<T> {
+    Take(T),
+    /// Not for this phone. `installed`: this very program is what the phone has now.
+    Pass { installed: bool },
 }
 
 /// Select before staging any installation. Only a genuinely incompatible
 /// release permits searching older releases. Retrieval or verification errors
 /// must be visible to the owner, since the missing information may prohibit
-/// installing or updating this app.
+/// installing or updating this app. An update goes back to an older release only
+/// from a program that `prepare` finds to be not for this phone.
 fn select_release_asset<T>(
     releases_json: &[u8],
     pkg_id: &str,
     arch: TargetArch,
     updating: bool,
     installed_tag: Option<&str>,
-    mut prepare: impl FnMut(&ReleaseAsset) -> Result<T, String>,
+    mut prepare: impl FnMut(&ReleaseAsset) -> Result<Look<T>, String>,
 ) -> Result<Option<(ReleaseAsset, T)>, String> {
     let root = json::parse(releases_json).map_err(|_| "Invalid GitHub releases JSON".to_string())?;
     let releases = root.as_arr().ok_or("Invalid GitHub releases JSON")?;
-    let installed = installed_tag.filter(|_| updating).and_then(|tag| {
+    let mut installed = installed_tag.filter(|_| updating).and_then(|tag| {
         releases.iter().position(|release| {
             release.get("draft") != Some(&json::Val::Bool(true))
                 && release.get("tag_name").and_then(json::Val::as_str) == Some(tag)
@@ -938,14 +963,15 @@ fn select_release_asset<T>(
                 format!("Could not verify release ({error}). Retry Install.")
             }
         };
-        match pick_asset_in_release(rel, pkg_id, arch).map_err(report)? {
-            Some(asset) => {
-                let prepared = prepare(&asset).map_err(report)?;
-                return Ok(Some((asset, prepared)));
+        if let Some(asset) = pick_asset_in_release(rel, pkg_id, arch).map_err(report)? {
+            match prepare(&asset).map_err(report)? {
+                Look::Take(prepared) => return Ok(Some((asset, prepared))),
+                Look::Pass { installed: true } => installed = None,
+                Look::Pass { installed: false } => {}
             }
-            None => if versions::policy_asset(rel).map_err(report)?.is_some() {
-                return Err("No compatible binary for a release with an install policy".into());
-            },
+        }
+        if versions::policy_asset(rel).map_err(report)?.is_some() {
+            return Err("No compatible binary for a release with an install policy".into());
         }
     }
     if installed.is_some() {
@@ -1479,6 +1505,18 @@ fn install_or_update_from_github(
         }
         versions::fresh_only(&pkg_id, asset)
     };
+    let download = |asset: &ReleaseAsset| -> Result<Vec<u8>, String> {
+        progress(InstallStage::Downloading);
+        let resp = http_get_follow(&asset.url, &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")])?;
+        if resp.status != 200 { return Err(format!("Download returned HTTP {}", resp.status)); }
+        versions::verify_asset(asset, resp.body.len() as u64, &sha256_hex(&resp.body))?;
+        verify_elf(&resp.body, TargetArch::current())?;
+        Ok(resp.body)
+    };
+    // Whether newer releases were passed over because they need the owner's Mac, and the program
+    // already downloaded to find that out about the one that is taken.
+    let mut mac_only = false;
+    let mut downloaded = None;
     let (asset, mut commit, fresh_only) = if let Some(version) = selected {
         if version.repo != repo || version.asset.digest.is_none() {
             return failed("Version no longer matches this repository".into());
@@ -1510,9 +1548,20 @@ fn install_or_update_from_github(
         match select_release_asset(&resp.body, &pkg_id, TargetArch::current(), existing || replace, installed_tag, |asset| {
             let commit = asset.tag.as_deref().and_then(|tag| versions::resolve_ref(&repo, "tags", tag).ok());
             let fresh_only = release_policy(asset, commit.as_deref())?;
-            Ok((commit, fresh_only))
+            let allowed = versions::guard_update(existing || replace, prior_fresh_only, fresh_only).is_ok();
+            let program = (allowed && asset.kind == AssetKind::Elf).then(|| download(asset));
+            if let Some(bytes) = program.as_ref().and_then(|p| p.as_ref().ok()).filter(|bytes| needs_mac(bytes)) {
+                mac_only = true;
+                let digest = sha256_hex(bytes);
+                return Ok(Look::Pass { installed: receipt.as_ref().is_some_and(|r| r.digest == digest) });
+            }
+            Ok(Look::Take((commit, fresh_only, program)))
         }) {
-            Ok(Some((asset, (commit, fresh_only)))) => (Some(asset), commit, fresh_only),
+            Ok(Some((asset, (commit, fresh_only, program)))) => {
+                downloaded = program;
+                (Some(asset), commit, fresh_only)
+            }
+            Ok(None) if mac_only => return failed(NEEDS_MAC.into()),
             Ok(None) => (None, None, false),
             Err(e) => return failed(e),
         }
@@ -1554,17 +1603,11 @@ fn install_or_update_from_github(
         }
         _ => {
             let payload = match asset {
-                Some(ref asset) => {
-                    progress(InstallStage::Downloading);
-                    let resp = match http_get_follow(&asset.url, &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")]) {
-                        Ok(r) => r,
-                        Err(e) => return failed(e),
-                    };
-                    if resp.status != 200 { return failed(format!("Download returned HTTP {}", resp.status)); }
-                    if let Err(e) = versions::verify_asset(asset, resp.body.len() as u64, &sha256_hex(&resp.body)) { return failed(e); }
-                    if let Err(e) = verify_elf(&resp.body, TargetArch::current()) { return failed(e.into()); }
-                    resp.body
-                }
+                Some(ref asset) => match downloaded.take().unwrap_or_else(|| download(asset)) {
+                    Ok(bytes) if needs_mac(&bytes) => return failed(VERSION_NEEDS_MAC.into()),
+                    Ok(bytes) => bytes,
+                    Err(e) => return failed(e),
+                },
                 None => match try_python_fallback(&repo, preferred_branch, &title, &progress) {
                     PreparedPayload::Ready { bytes, title: name, commit: source } => {
                         title = name;
@@ -1584,10 +1627,11 @@ fn install_or_update_from_github(
     match outcome {
         Ok((digest, bytes)) => {
             if !fresh_only && !existing && !replace { versions::clear_update_guard(&pkg_id); }
+            let note = mac_only.then(|| format!("Newer needs a Mac; installed {version}"));
             let receipt_saved = versions::save_receipt(&pkg_id, &versions::Receipt {
                 repo, version, commit, digest, bytes, verified, fresh_only,
             });
-            InstallOutcome::Ok { key: key.to_string(), pkg_id, receipt_saved }
+            InstallOutcome::Ok { key: key.to_string(), pkg_id, receipt_saved, note }
         }
         Err(message) => failed(message),
     }
@@ -1980,6 +2024,41 @@ mod tests {
         );
         assert_eq!(format_install_error("error bad download digest"), "bad download digest");
         assert_eq!(format_install_error(""), "Install failed");
+    }
+
+    #[test]
+    fn a_release_that_only_shows_a_mac_is_passed_over() {
+        let native = fake_elf(2, 183, b"Pads\0Loops\0");
+        let remote = fake_elf(2, 183, b"Violet Apps on MacOpen Violet Apps on your Mac.Enter the address");
+        assert!(needs_mac(&remote) && !needs_mac(&native) && !needs_mac(b""));
+
+        let release = |tag: &str| format!(r#"{{"tag_name":"{tag}","assets":[{{"name":"synth-aarch64.elf","browser_download_url":"https://example.com/{tag}.elf","size":20}}]}}"#);
+        let releases = format!("[{},{},{}]", release("v3"), release("v2"), release("v1"));
+        // Which release is taken, and which are looked at, when the named ones need a Mac. `has` is the
+        // release whose program the phone has, `installed` the tag its receipt names.
+        let choose_with = |updating, installed, has: Option<&str>, mac: &[&str]| {
+            let mut seen = Vec::new();
+            let chosen = select_release_asset(releases.as_bytes(), "synth", TargetArch::Aarch64, updating, installed, |asset| {
+                let tag = asset.tag.clone().unwrap();
+                seen.push(tag.clone());
+                Ok(if mac.contains(&tag.as_str()) { Look::Pass { installed: has == Some(tag.as_str()) } } else { Look::Take(()) })
+            }).map(|found| found.and_then(|(asset, ())| asset.tag));
+            (chosen, seen.join(" "))
+        };
+        let choose = |updating, installed, mac: &[&str]| choose_with(updating, installed, installed, mac);
+        assert_eq!(choose(false, None, &[]), (Ok(Some("v3".into())), "v3".into()));
+        assert_eq!(choose(false, None, &["v3", "v2"]), (Ok(Some("v1".into())), "v3 v2 v1".into()));
+        assert_eq!(choose(false, None, &["v3", "v2", "v1"]), (Ok(None), "v3 v2 v1".into()));
+        // An update from a release that needs a Mac may go back; from any other one it may not.
+        assert_eq!(choose(true, Some("v3"), &["v3", "v2"]).0, Ok(Some("v1".into())));
+        assert_eq!(choose(true, Some("v2"), &["v3", "v2"]).0, Ok(Some("v1".into())));
+        assert_eq!(choose(true, Some("v2"), &["v3"]), (Ok(Some("v2".into())), "v3 v2".into()));
+        // The release was replaced under its tag by one that needs a Mac: what the phone has stays.
+        assert!(choose_with(true, Some("v2"), None, &["v3", "v2"]).0.is_err());
+        let policy = releases.replacen("]}", r#",{"name":"violet-install.json","browser_download_url":"https://example.com/p.json","size":20,"digest":"sha256:DIGEST"}]}"#, 1)
+            .replace("DIGEST", &"a".repeat(64));
+        assert!(select_release_asset(policy.as_bytes(), "synth", TargetArch::Aarch64, false, None, |_| Ok(Look::<()>::Pass { installed: false }))
+            .unwrap_err().contains("install policy"), "a release with a policy is never passed over in silence");
     }
 
     #[test]
