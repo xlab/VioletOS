@@ -13,6 +13,8 @@
 /// 48 kHz): Audio copies frames from `played` on, so frames right there may
 /// already be on their way to the speaker.
 pub const LEAD: u32 = 960;
+/// What Audio takes before it plays it: at least 30 ms (`VAUD_LEAD_FRAMES`).
+const HELD: u32 = 1_440;
 
 /// Where the stream's next frame goes. A new stream, or one that fell behind
 /// what Audio has played, joins `LEAD` frames after `played`, or at the end of
@@ -36,6 +38,18 @@ pub fn position(at: Option<u32>, written: u32, played: u32) -> u32 {
 pub fn room(at: Option<u32>, written: u32, played: u32, frames: u32) -> u32 {
     let at = position(at, written, played);
     frames.saturating_sub(at.wrapping_sub(played))
+}
+
+/// Frames that can still pass until only the last 30 ms are left in which the
+/// stream's next frame must come to follow its last one without a gap. Alone
+/// that is when Audio has taken all of it; among frames of other streams a
+/// late one joins afresh, so there it is sooner. Not the same as what the
+/// stream wrote less the time since then: when the whole phone stood still,
+/// Audio took nothing in that time.
+pub fn ahead(at: Option<u32>, written: u32, played: u32) -> u32 {
+    let Some(at) = at else { return 0 };
+    let from = if at == written { played } else { played.wrapping_add(LEAD + HELD) };
+    (at.wrapping_sub(from) as i32).max(0) as u32
 }
 
 /// C1-smooth soft-limiting sample mix: bit-exact linear sum below 75% full scale,

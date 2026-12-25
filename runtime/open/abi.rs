@@ -70,6 +70,11 @@ pub struct PresentRect {
 // Audio service mixes all open streams and applies hardware volume & headphone routing.
 
 pub const AUDIO_IOC_CONFIG: u32 = 0x5610;
+/// Writes to the u32 at its argument how many frames can still pass until
+/// only 30 ms are left to write the stream's next one without a gap. For an
+/// app that wants to be heard soon and queues little: its clock alone does not
+/// show that the phone stood still.
+pub const AUDIO_IOC_AHEAD: u32 = 0x5611;
 pub const AUDIO_FMT_S16LE: u32 = 1;
 pub const AUDIO_FMT_F32LE: u32 = 2;
 

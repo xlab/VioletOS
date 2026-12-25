@@ -23,6 +23,7 @@ use core::mem::size_of;
 fn audio_abi_constants_and_structs_match_apps() {
     assert_eq!(abi::DEV_AUDIO, "/dev/violet/audio");
     assert_eq!(abi::AUDIO_IOC_CONFIG, 0x5610);
+    assert_eq!(abi::AUDIO_IOC_AHEAD, 0x5611);
     assert_eq!(abi::AUDIO_FMT_S16LE, 1);
     assert_eq!(abi::AUDIO_FMT_F32LE, 2);
     assert_eq!(size_of::<abi::AudioConfig>(), 16);
@@ -88,6 +89,36 @@ fn pcmmix_partial_frames_and_16k_ring_wraparound() {
         pcmmix::write(&mut ring, &mut written, played, &mut at, 2, &mut pending, &[5, 0, 6, 0]),
         4
     );
+}
+
+/// A stream's next frame can come 30 ms after `ahead` has run out, alone and beside another one;
+/// a frame later there is a gap.
+#[test]
+fn ahead_says_until_when_a_stream_goes_on_without_a_gap() {
+    let mut ring = vec![[0i16; 2]; 16_384];
+    let mut write = |written: &mut u32, played: u32, at: &mut Option<u32>, frames: usize| {
+        let data = vec![1u8; frames * 4];
+        assert_eq!(pcmmix::write(&mut ring, written, played, at, 2, &mut Vec::new(), &data), data.len());
+    };
+    let start = u32::MAX - 700; // the counters wrap
+    assert_eq!(pcmmix::ahead(None, start, start), 0);
+    for (other, ahead) in [(0, 2_500), (9_000, 1_060)] {
+        let (mut written, mut played, mut at, mut music) = (start, start, None, None);
+        write(&mut written, played, &mut music, other);
+        write(&mut written, played, &mut at, 2_500);
+        assert_eq!(pcmmix::ahead(at, written, played), ahead);
+        // Audio takes nothing while the phone stands still, however long that is.
+        played = played.wrapping_add(400);
+        assert_eq!(pcmmix::ahead(at, written, played), ahead - 400);
+        played = played.wrapping_add(ahead - 400);
+        assert_eq!(pcmmix::ahead(at, written, played), 0);
+        if other > 0 {
+            played = played.wrapping_add(1_440);
+            assert_ne!(pcmmix::position(at, written, played + 1), at.unwrap());
+        }
+        assert_eq!(pcmmix::position(at, written, played), at.unwrap());
+        assert_eq!(pcmmix::ahead(at, written, played.wrapping_add(2_000)), 0);
+    }
 }
 
 #[test]

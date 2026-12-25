@@ -2171,6 +2171,14 @@ impl Runtime {
                     _ => Done(ENOTTY),
                 }
             }
+            // AUDIO_IOC_AHEAD: how many frames can still pass until the stream's next one must come soon.
+            0x5611 => {
+                let ahead = match &f.borrow().kind {
+                    Kind::Audio { at, .. } => super::device::audio_ahead(*at),
+                    _ => return Done(ENOTTY),
+                };
+                Done(if self.wr32(i, ptr, ahead) { 0 } else { EFAULT })
+            }
             0x5421 => {
                 let on = self.rd32(i, ptr).unwrap_or(0) != 0;
                 let mut f = f.borrow_mut();

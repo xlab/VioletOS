@@ -1286,6 +1286,11 @@ fn pcm_room(at: Option<u32>) -> u32 {
     let (written, played) = pcm_heads();
     super::pcmmix::room(at, written, played, PCM_FRAMES)
 }
+/// Frames that can still pass until the next of the stream at `at` must come soon (pcmmix.rs).
+pub fn audio_ahead(at: Option<u32>) -> u32 {
+    let (written, played) = pcm_heads();
+    super::pcmmix::ahead(at, written, played)
+}
 /// Mix whole frames from `data` (after any partial frame left over) into the
 /// ring at the stream's position `at` (pcmmix.rs). Returns the bytes taken,
 /// which may be fewer than given when the stream's room runs out.
