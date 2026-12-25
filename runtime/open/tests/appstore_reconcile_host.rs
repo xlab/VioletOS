@@ -240,6 +240,39 @@ fn ota_reconciles_superseded_elf_and_preserves_builtin_and_home_titles() {
     assert_eq!(fs3.contents("/apps/notes"), Some(&builtin_notes[..]));
 }
 
+/// Synth was in the Store before it was in the image, where an app added to a finished image is a
+/// folder with its program `main`.
+#[test]
+fn an_app_that_is_a_folder_of_the_image_supersedes_the_one_from_the_store() {
+    let mut medium = HostMedium::new(2048);
+    let mut fs1 = fs::Fs::new(leaked_cpio(&[
+        ("apps", &[], 0o040755),
+        ("apps/.home", b"music\tMusic\n", 0o100644),
+        ("apps/.manifests", b"@music\ncaps: audio-out\n", 0o100644),
+    ]));
+    let mut store1 = appstore::Store::load(&mut fs1, &mut medium);
+    let old = b"\x7fELF synth-of-the-store".to_vec();
+    let digest = hex_lower(&sha256(&old));
+    *fs1.writable(&format!("/tmp/get-{digest}"), true, true, 0).unwrap() = old.clone();
+    assert_eq!(store1.add_app(&mut fs1, &mut medium, "synth", "Pads", &digest, 1), Ok(true));
+    assert_eq!(fs1.contents("/apps/synth"), Some(old.as_slice()));
+
+    let program = b"\x7fELF synth-of-the-image";
+    let home = b"music\tMusic\nsynth\tSynth\n";
+    let mut fs2 = fs::Fs::new(leaked_cpio(&[
+        ("apps", &[], 0o040755),
+        ("apps/synth", &[], 0o040755),
+        ("apps/synth/main", program, 0o100755),
+        ("apps/.home", home, 0o100644),
+        ("apps/.manifests", b"@music\ncaps: audio-out\n@synth\ncaps: audio-out\n", 0o100644),
+    ]));
+    let store2 = appstore::Store::load(&mut fs2, &mut medium);
+    assert!(store2.entries.is_empty(), "the store's copy is given up: {:?}", store2.list());
+    assert_eq!(fs2.contents("/apps/synth/main"), Some(&program[..]));
+    assert!(!fs2.from_layer("/apps/synth"));
+    assert_eq!(fs2.contents("/apps/.home"), Some(&home[..]));
+}
+
 #[test]
 fn ota_reconciles_superseded_bundle_without_mounting_or_pending_verification() {
     let mut medium = HostMedium::new(4096);

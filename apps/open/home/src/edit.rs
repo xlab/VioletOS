@@ -616,14 +616,14 @@ fn phone() -> bool {
 /// The applications other than games that Home shows on the phone: the design's own (os/shell.js
 /// CORE at 6c4c3f4: Music, Recorder, Calculator, Compass, Notes, Maps, the Arcade, Health,
 /// Pixels, the Store and Settings; Chess and Meld are games, on Home when their owner puts them
-/// there, games.rs). Community is not built (round 29): its tile is the Store's offer of it
+/// there, games.rs), and Synth, where the image has it. Community is not built (round 29): its tile is the Store's offer of it
 /// (`visible`), never the earlier application.
 pub fn on_home(name: &str) -> bool {
     // (9 Dec) the owner's set is Studio's; the classic look keeps the set it had (CI's QEMU tests tap it)
     if !violet::faceplate::studio::on() {
         return matches!(
             name,
-            "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
+            "music" | "locomo" | "synth" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
                 | "health" | "pixels" | "store" | "violet-repos" | "settings" | "missions"
                 | "abi64" | "sounds"
         );
@@ -633,7 +633,7 @@ pub fn on_home(name: &str) -> bool {
         // (8 Dec, the owner: "the essential apps we need are missions, music, compass, recorder, and
         // then health, calculator, arcade, notes, store, settings"): Maps and Icons are off Home
         // (9 Dec) My Violet, your applications (faceplate os/shell.js CORE)
-        "missions" | "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "arcade"
+        "missions" | "music" | "locomo" | "synth" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "arcade"
             | "health" | "store" | "violet-repos" | "settings" | "myviolet"
             // (9 Dec) Messages is built (bitchat in Studio): its real tile, not the page of one not built
             | "bitchat"
@@ -707,6 +707,37 @@ mod tests {
         let mut names: Vec<_> = installed.iter().filter(|a| on_home(&a.name)).map(|a| a.name.clone()).collect();
         names.sort();
         assert_eq!(names, ["arcade", "bitchat", "missions", "music"]);
+    }
+
+    /// An image may have the synthesizer or not: it is the second tile, and the others are where they were.
+    #[test]
+    fn the_synthesizer_is_next_to_music_and_moves_nothing_that_was_put_in_order() {
+        let _look = violet::faceplate::look::hold_worn();
+        let manifests = "@calculator\n@music\n@recorder\n@settings\n@store\n";
+        let home = "calculator\tCalculator\nmusic\tMusic\nrecorder\tRecorder\nsettings\tSettings\nstore\tStore\n";
+        for (form, order) in [
+            ("faceplate", ["music", "recorder", "calculator", "store", "settings"]),
+            ("studio", ["store", "settings", "music", "recorder", "calculator"]),
+        ] {
+            violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", form)]));
+            let names = |layout: &Layout, synth: bool| -> Vec<String> {
+                let (tile, manifest) = if synth { ("synth\tSynth\n", "@synth\ncaps: audio-out\n") } else { ("", "") };
+                let installed = crate::ui::apps(&format!("{home}{tile}"));
+                let image = image_apps(&format!("{manifests}{manifest}"));
+                layout.visible_on(&installed, 0, &image, true).into_iter().map(|a| a.name).filter(|n| !n.starts_with(SUGGEST)).collect()
+            };
+            assert_eq!(names(&Layout::default(), false), order);
+            let mut with = order.to_vec();
+            with.insert(order.iter().position(|n| *n == "music").unwrap() + 1, "synth");
+            assert_eq!(names(&Layout::default(), true), with);
+
+            // Somebody comes back who put the tiles in an order of their own and hid one.
+            let mut own = Layout::default();
+            own.order = ["store", "recorder", "music", "settings"].map(String::from).to_vec();
+            own.hidden.insert("calculator".into());
+            assert_eq!(names(&own, false), ["store", "recorder", "music", "settings"]);
+            assert_eq!(names(&own, true), ["store", "recorder", "music", "settings", "synth"]);
+        }
     }
 
     /// Round 25: a game is on Home only once its owner put it there (the Arcade's key), even if

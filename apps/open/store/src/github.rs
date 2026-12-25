@@ -1481,6 +1481,12 @@ fn is_installed(pkg: &str) -> bool {
     violet::sys("installed").lines().any(|line| line.split('\t').next() == Some(pkg))
 }
 
+/// An application of the image is not in the runtime's list of installed ones, and the runtime
+/// refuses another of its name only when the download is there.
+fn in_image(pkg: &str) -> bool {
+    fs::read_to_string("/apps/.manifests").is_ok_and(|all| crate::catalogue::has_manifest(&all, pkg))
+}
+
 fn install_or_update_from_github(
     key: &str,
     repo: &str,
@@ -1501,6 +1507,9 @@ fn install_or_update_from_github(
             && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')))
         .map(String::from)
         .or_else(|| derive_pkg_id(&repo, repo_name)) else { return failed("Invalid application name".into()); };
+    if in_image(&pkg_id) {
+        return failed("It is already on this phone".into());
+    }
     let default_title = preferred_title.map(|t| clean_title(t, &pkg_id))
         .unwrap_or_else(|| derive_title(repo_name, &pkg_id));
     let existing = is_installed(&pkg_id);

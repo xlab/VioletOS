@@ -650,4 +650,33 @@ mod tests {
         assert!(messages.installed && messages.built_in && !messages.removable);
         assert_eq!(messages.uses, ["hci"]);
     }
+
+    #[test]
+    fn a_repository_whose_app_is_in_the_image_offers_open_and_nothing_to_get() {
+        let remote = [RemoteRepo {
+            full_name: "Leanderlorenzo/violetos-synth".into(),
+            name: "violetos-synth".into(),
+            owner: "Leanderlorenzo".into(),
+            description: "A pocket synthesizer".into(),
+            stars: 3,
+            topics: vec!["violetos".into()],
+            default_branch: "main".into(),
+            pkg_id: "synth".into(),
+            title: "Synth".into(),
+            kind: RepoKind::Media,
+        }];
+        // The runtime lists only what it installed itself.
+        let installed = ".free\t1048576\t\n";
+        let all = build_with_state("synth\tSynth\n", "@synth\ncaps: audio-out\n", installed, &remote);
+        let found: Vec<_> = all.iter().filter(|e| e.id == "synth").collect();
+        assert_eq!(found.len(), 1);
+        let synth = found[0];
+        assert!(synth.installed && synth.built_in && !synth.removable);
+        assert_eq!(synth.from.as_deref(), Some("github.com/Leanderlorenzo/violetos-synth"));
+        assert_eq!(synth.uses, ["audio-out"]);
+
+        let all = build_with_state("", "", installed, &remote);
+        let synth = all.iter().find(|e| e.id == "synth").unwrap();
+        assert!(!synth.installed && !synth.built_in, "without it in the image, there is something to get");
+    }
 }

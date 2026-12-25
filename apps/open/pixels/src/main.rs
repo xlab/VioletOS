@@ -268,7 +268,7 @@ fn applications_with(catalog: &str, games_on_home: &[String]) -> Vec<App> {
         found.retain(|a| a.id != "music");
     }
     let mut out = Vec::with_capacity(found.len());
-    for id in ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels", "community", "violet-repos", "store", "settings", "ladybird"] {
+    for id in ["locomo", "music", "synth", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels", "community", "violet-repos", "store", "settings", "ladybird"] {
         if let Some(at) = found.iter().position(|a| a.id == id) {
             out.push(found.remove(at));
         }

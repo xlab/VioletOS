@@ -226,7 +226,7 @@ const STUDIO_WORDS_X: f32 = 62.0;
 const STUDIO_CLEAR: (f32, f32) = (322.0, 11.0); // (9 Dec: where the microphone was, its centre 26 from the field's end)
 /// The applications search offers before anything is typed, after the ones used last
 /// (os/shell.js `CORE`).
-const CORE: [&str; 15] = ["music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels", "missions", "myviolet", "store", "settings"];
+const CORE: [&str; 16] = ["music", "synth", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels", "missions", "myviolet", "store", "settings"];
 
 /// Cached rasterized static tile sprite (frame == 0, unpressed, no live motion).
 struct CachedTile {
@@ -1907,7 +1907,7 @@ mod tests {
             fp::look::settings_from(&[("iconTheme", "rough"), ("motion", "always")]),
         ] {
             fp::look::wear(settings);
-            for name in ["compass", "music", "notes", "browser", "maps", "recorder", "calculator", "health", "store", "settings", "arcade", "missions", "myviolet"] {
+            for name in ["compass", "music", "synth", "notes", "browser", "maps", "recorder", "calculator", "health", "store", "settings", "arcade", "missions", "myviolet"] {
                 for running in [false, true] {
                     for start in [-40.3f64, 0.3, 13.3, 140.3, 400.3, 1234.7, 5000.3] {
                         let frame = |t: f64| fp::film_frame(name, t, running);
