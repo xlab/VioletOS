@@ -1514,12 +1514,14 @@ impl Runtime {
     //
     // An app that asked for several fingers (an instrument, a game) has its press at once: it
     // does not wait to see whether the contact becomes the Home gesture. If it does, the app gets
-    // the lift then, and nothing more of the contact.
+    // the lift then, and nothing more of the contact. And the strip has no margin: a finger that
+    // lands above it may glide up at once, from pad to pad.
     fn home_contact(&mut self, i: usize, x: i32, y: i32, down: bool, slot: Option<u8>, emit_mt: bool, now: u64) -> bool {
         use super::app_motion::{Edge, Motion, Tile, EDGE, H, MARGIN};
         if self.home == Some(i) || !self.focused || super::trusted_ui::covers() { return false; }
         let Some(app) = self.apps[i].as_ref() else { return false };
         let owner = app.pid;
+        let margin = if app.multitouch { 0 } else { MARGIN };
         let agent = cfg!(band_over_app) && self.started_from(i, "/apps/agent");
         // the agent's screen held from the bottom edge: the finger draws its outline in until
         // it lets go
@@ -1535,7 +1537,7 @@ impl Runtime {
         // A finger down in the strip (or the margin above it, where only a flick whose first
         // move carries back into the strip becomes the gesture): undecided until it moves, the
         // same for every app, the agent too (app_motion `touch`).
-        if down && !self.shell.held && y >= H - EDGE - MARGIN {
+        if down && !self.shell.held && y >= H - EDGE - margin {
             if !self.shell.motion.is_some_and(|m| m.owner == owner) {
                 let tile = self.home_tile(i, owner);
                 let mut motion = Motion::opened(owner, tile.unwrap_or(Tile::fallback()), now);
