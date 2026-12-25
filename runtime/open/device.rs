@@ -866,6 +866,10 @@ pub struct Shell {
     last_xy: (i32, i32),
     /// Per-slot active multi-touch coordinates delivered to an opted-in front app.
     mt_slots: [Option<(i32, i32)>; 16],
+    /// The slot of the contact waiting in the edge strip, where Display names it.
+    edge_slot: Option<u8>,
+    /// The app has the press of the contact waiting in the edge strip already (`home_contact`).
+    edge_told: bool,
     pub message: String,
 }
 
@@ -1502,7 +1506,11 @@ impl Runtime {
     }
 
     // Own the contact until release, including when the user catches an opening or returning app.
-    fn home_contact(&mut self, i: usize, x: i32, y: i32, down: bool, now: u64) -> bool {
+    //
+    // An app that asked for several fingers (an instrument, a game) has its press at once: it
+    // does not wait to see whether the contact becomes the Home gesture. If it does, the app gets
+    // the lift then, and nothing more of the contact.
+    fn home_contact(&mut self, i: usize, x: i32, y: i32, down: bool, slot: Option<u8>, emit_mt: bool, now: u64) -> bool {
         use super::app_motion::{Edge, Motion, Tile, EDGE, H, MARGIN};
         if self.home == Some(i) || !self.focused || super::trusted_ui::covers() { return false; }
         let Some(app) = self.apps[i].as_ref() else { return false };
@@ -1531,9 +1539,17 @@ impl Runtime {
                 motion.corner = self.home_corner();
                 self.shell.motion = Some(motion);
             }
-            self.shell.motion.as_mut().unwrap().grab(x, y, now);
+            let m = self.shell.motion.as_mut().unwrap();
+            m.grab(x, y, now);
+            // (not while its window still moves: this contact may be there to catch it)
+            let at_once = m.shows_app() && self.apps[i].as_ref().is_some_and(|a| a.multitouch);
+            self.shell.edge_slot = slot;
+            self.shell.edge_told = at_once;
             self.shell.held = true;
             self.shell.last_xy = (x, y);
+            if at_once {
+                self.tell(i, EVENT_TOUCH_DOWN, x, y, slot.filter(|_| emit_mt), now);
+            }
             return true;
         }
         let Some(m) = self.shell.motion.as_mut().filter(|m| m.owner == owner && m.has_contact()) else { return false };
@@ -1562,7 +1578,7 @@ impl Runtime {
                 self.hand_to_home();
                 return true;
             }
-            Edge::Began => {}
+            Edge::Began => self.edge_lift(now),
             // A contact in the edge strip that did not become the Home gesture is the app's: a
             // tap there (space, 123, the action key in the keyboard's bottom padding) or a drag
             // that went sideways or down. It reaches the app as it happened, from its start.
@@ -1575,9 +1591,11 @@ impl Runtime {
                 let (x, y) = if down { (x, y) } else { self.shell.last_xy };
                 self.shell.held = down;
                 self.shell.last_xy = (x, y);
-                let t = now / 1000;
-                self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_DOWN, code: 0, x: ox, y: oy, value: 0 });
-                self.event(i, InputEvent { timestamp_us: t, kind: if down { EVENT_TOUCH_MOVE } else { EVENT_TOUCH_UP }, code: 0, x, y, value: 0 });
+                let slot = slot.filter(|_| emit_mt);
+                if !core::mem::take(&mut self.shell.edge_told) {
+                    self.tell(i, EVENT_TOUCH_DOWN, ox, oy, slot, now);
+                }
+                self.tell(i, if down { EVENT_TOUCH_MOVE } else { EVENT_TOUCH_UP }, x, y, slot, now);
                 return true;
             }
             Edge::Let { home } | Edge::Jumped { home } => {
@@ -1634,6 +1652,7 @@ impl Runtime {
         let now = sys::now_ns();
         if let Some(m) = self.shell.motion.as_mut().filter(|m| m.has_contact()) {
             m.cancel(now);
+            self.edge_lift(now);
             self.shell.held = false;
             return;
         }
@@ -2030,6 +2049,7 @@ impl Runtime {
         if !self.focused || super::trusted_ui::covers() || !alive || !in_place {
             // (a finger the edge strip held: the rest of its contact is no one's until it lifts)
             if motion.has_contact() && self.shell.held {
+                self.edge_lift(now);
                 self.shell.held = false;
                 self.shell.swallow = true;
             }
@@ -2047,10 +2067,13 @@ impl Runtime {
                 self.shell.motion_dirty = None;
             }
             if let Some(i) = self.foreground.filter(|_| self.shell.held) {
-                let t = now / 1000;
-                self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_DOWN, code: 0, x: ox, y: oy, value: 0 });
+                // (with several fingers down the slot snapshots say it: `touch_slots`)
+                let slot = self.shell.edge_slot.filter(|_| !self.ring.multi);
+                if !core::mem::take(&mut self.shell.edge_told) {
+                    self.tell(i, EVENT_TOUCH_DOWN, ox, oy, slot, now);
+                }
                 if (x, y) != (ox, oy) {
-                    self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_MOVE, code: 0, x, y, value: 0 });
+                    self.tell(i, EVENT_TOUCH_MOVE, x, y, slot, now);
                 }
                 self.shell.last_xy = (x, y);
             }
@@ -2436,10 +2459,15 @@ impl Runtime {
             return;
         }
         let t = now / 1000;
+        // (the finger that became the Home gesture is the system's until it lifts)
+        let holding = self.shell.edge_slot.filter(|_| self.shell.motion.is_some_and(|m| m.dragging()));
         let mut seen = [false; 16];
         for s in slots {
             let idx = s.id as usize;
             if idx >= 16 {
+                continue;
+            }
+            if holding == Some(s.id) {
                 continue;
             }
             seen[idx] = true;
@@ -2510,7 +2538,8 @@ impl Runtime {
             self.shell.held = down;
             return;
         };
-        if self.home_contact(i, x, y, down, now) { return; }
+        let slot = slot_id.filter(|&id| id < 16);
+        if self.home_contact(i, x, y, down, slot, emit_mt, now) { return; }
         // Holding the top edge for a second returns to the app list.
         if down && !self.shell.held {
             self.shell.down_at = Some((x, y, now));
@@ -2552,18 +2581,36 @@ impl Runtime {
         if self.shell.in_band && !cfg!(band_over_app) {
             return;
         }
-        self.event(i, InputEvent { timestamp_us: now / 1000, kind, code: 0, x, y, value: 0 });
-        if emit_mt && self.apps[i].as_ref().is_some_and(|a| a.multitouch) {
-            if let Some(sid) = slot_id.filter(|&id| (id as usize) < 16) {
-                let mt_kind = match kind {
-                    EVENT_TOUCH_DOWN => EVENT_TOUCH_SLOT_DOWN,
-                    EVENT_TOUCH_MOVE => EVENT_TOUCH_SLOT_MOVE,
-                    _ => EVENT_TOUCH_SLOT_UP,
-                };
-                self.shell.mt_slots[sid as usize] = if down { Some((x, y)) } else { None };
-                self.event(i, InputEvent { timestamp_us: now / 1000, kind: mt_kind, code: sid as u16, x, y, value: i32::from(down) });
-            }
+        self.tell(i, kind, x, y, slot.filter(|_| emit_mt), now);
+    }
+
+    /// The first finger's change for app `i`, and its slot event (`slot`: where Display names it
+    /// and no slot snapshot says the same) for an app that asked for several fingers.
+    fn tell(&mut self, i: usize, kind: u16, x: i32, y: i32, slot: Option<u8>, now: u64) {
+        let t = now / 1000;
+        self.event(i, InputEvent { timestamp_us: t, kind, code: 0, x, y, value: 0 });
+        let Some(slot) = slot.filter(|_| self.apps[i].as_ref().is_some_and(|a| a.multitouch)) else { return };
+        let down = kind != EVENT_TOUCH_UP;
+        let kind = match kind {
+            EVENT_TOUCH_DOWN => EVENT_TOUCH_SLOT_DOWN,
+            EVENT_TOUCH_MOVE => EVENT_TOUCH_SLOT_MOVE,
+            _ => EVENT_TOUCH_SLOT_UP,
+        };
+        self.shell.mt_slots[slot as usize] = down.then_some((x, y));
+        self.event(i, InputEvent { timestamp_us: t, kind, code: slot as u16, x, y, value: i32::from(down) });
+    }
+
+    /// The contact waiting in the edge strip is not the app's after all, and the app has its
+    /// press already: the lift, where the finger was last.
+    fn edge_lift(&mut self, now: u64) {
+        if !core::mem::take(&mut self.shell.edge_told) {
+            return;
         }
+        let Some(i) = self.foreground else { return };
+        let (x, y) = self.shell.last_xy;
+        // (a slot snapshot may have named the press since: the lift goes to whichever slot has it)
+        let slot = self.shell.edge_slot.filter(|&id| self.shell.mt_slots[id as usize].is_some());
+        self.tell(i, EVENT_TOUCH_UP, x, y, slot, now);
     }
 
     pub fn event(&mut self, i: usize, e: InputEvent) {
@@ -2629,6 +2676,7 @@ impl Runtime {
         self.shell.lip_back = None;
         self.location.cancel();
         self.shell.mt_slots = [None; 16];
+        self.shell.edge_told = false;
         self.foreground = next;
     }
     /// App memory in KiB: the pool left, and per running app its pages plus its
@@ -2704,6 +2752,7 @@ impl Runtime {
         let now_ns = sys::now_ns();
         let now = now_ns / 1000;
         if value == LIFECYCLE_FOCUS_LOST && self.foreground == Some(i) {
+            self.edge_lift(now_ns);
             self.release_mt_slots(now_ns);
         }
         if value == LIFECYCLE_FOCUS_LOST && self.audio {
