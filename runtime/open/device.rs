@@ -1600,7 +1600,8 @@ impl Runtime {
                 self.shell.last_xy = (x, y);
                 let slot = slot.filter(|_| emit_mt);
                 if !core::mem::take(&mut self.shell.edge_told) {
-                    self.tell(i, EVENT_TOUCH_DOWN, ox, oy, slot, now);
+                    let unnamed = slot.filter(|&id| self.shell.mt_slots[id as usize].is_none());
+                    self.tell(i, EVENT_TOUCH_DOWN, ox, oy, unnamed, now);
                 }
                 self.tell(i, if down { EVENT_TOUCH_MOVE } else { EVENT_TOUCH_UP }, x, y, slot, now);
                 return true;
@@ -2074,10 +2075,12 @@ impl Runtime {
                 self.shell.motion_dirty = None;
             }
             if let Some(i) = self.foreground.filter(|_| self.shell.held) {
-                // (with several fingers down the slot snapshots say it: `touch_slots`)
+                // (with several fingers down the slot snapshots say it: `touch_slots`; one may have
+                // named this press before the last batch)
                 let slot = self.shell.edge_slot.filter(|_| !self.ring.multi);
                 if !core::mem::take(&mut self.shell.edge_told) {
-                    self.tell(i, EVENT_TOUCH_DOWN, ox, oy, slot, now);
+                    let unnamed = slot.filter(|&id| self.shell.mt_slots[id as usize].is_none());
+                    self.tell(i, EVENT_TOUCH_DOWN, ox, oy, unnamed, now);
                 }
                 if (x, y) != (ox, oy) {
                     self.tell(i, EVENT_TOUCH_MOVE, x, y, slot, now);
