@@ -33,6 +33,11 @@ one. A version chosen in the list of versions is refused if it needs a Mac, and 
 is an app without any other release. `needs_mac` in `github.rs` recognizes these
 programs by the words on their first screen.
 
+If somebody has built such an app for the phone itself, `ON_THE_PHONE` in `github.rs`
+names the repository with those releases. The catalogue still names the author; Get,
+Update and the list of versions use the other repository, the Store says so, and the
+receipt on the app's page names it.
+
 ## Apps that require a fresh install
 
 An optional GitHub release asset called `violet-install.json` can restrict updates

@@ -255,7 +255,7 @@ fn pin_versions(
 }
 
 pub fn fetch_versions(repo: &str, pkg_id: &str) -> Result<Vec<Version>, String> {
-    let repo = normalize_repo(repo).ok_or("Invalid GitHub repository")?;
+    let repo = release_repo(normalize_repo(repo).ok_or("Invalid GitHub repository")?);
     let resp = http_get_follow(
         &format!("https://api.github.com/repos/{repo}/releases?per_page={VERSION_LIMIT}"),
         &[

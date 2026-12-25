@@ -762,6 +762,19 @@ pub fn needs_mac(elf: &[u8]) -> bool {
     elf.windows(MAC_SCREEN.len()).any(|words| words == MAC_SCREEN)
 }
 
+/// Applications whose newest releases need the owner's Mac, and the repository that has the same
+/// application built for the phone itself. The catalogue keeps naming the author; Get, Update and
+/// the list of versions use the releases that run here, and the receipt says where they came from.
+const ON_THE_PHONE: &[(&str, &str)] = &[("Leanderlorenzo/violetos-synth", "xlab/violetos-synth")];
+
+/// The repository whose releases are installed for a listed one.
+fn release_repo(repo: String) -> String {
+    match ON_THE_PHONE.iter().find(|(listed, _)| listed.eq_ignore_ascii_case(&repo)) {
+        Some((_, native)) => native.to_string(),
+        None => repo,
+    }
+}
+
 /// Append a `VMF1` manifest trailer after `program` (`body + len_u16_le + "VMF1"`),
 /// matching `runtime/open/policy.rs::envelope` and `tools/build_initfs.py`.
 pub fn wrap_vmf1(program: &[u8], manifest: &str) -> Option<Vec<u8>> {
@@ -1480,7 +1493,8 @@ fn install_or_update_from_github(
 ) -> InstallOutcome {
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let failed = |message: String| InstallOutcome::Error { key: key.to_string(), message };
-    let Some(repo) = normalize_repo(repo) else { return failed("Enter a GitHub owner and repository".into()); };
+    let Some(listed) = normalize_repo(repo) else { return failed("Enter a GitHub owner and repository".into()); };
+    let repo = release_repo(listed.clone());
     let repo_name = repo.split('/').nth(1).unwrap_or(&repo);
     let Some(pkg_id) = preferred_pkg_id
         .filter(|id| !id.is_empty() && id.len() <= 12 && !is_reserved_pkg(id)
@@ -1627,7 +1641,11 @@ fn install_or_update_from_github(
     match outcome {
         Ok((digest, bytes)) => {
             if !fresh_only && !existing && !replace { versions::clear_update_guard(&pkg_id); }
-            let note = mac_only.then(|| format!("Newer needs a Mac; installed {version}"));
+            let note = if repo != listed {
+                Some(format!("Native version from {repo}"))
+            } else {
+                mac_only.then(|| format!("Newer needs a Mac; installed {version}"))
+            };
             let receipt_saved = versions::save_receipt(&pkg_id, &versions::Receipt {
                 repo, version, commit, digest, bytes, verified, fresh_only,
             });
@@ -2024,6 +2042,20 @@ mod tests {
         );
         assert_eq!(format_install_error("error bad download digest"), "bad download digest");
         assert_eq!(format_install_error(""), "Install failed");
+    }
+
+    #[test]
+    fn a_native_version_comes_from_its_own_repository() {
+        for (listed, native) in ON_THE_PHONE {
+            assert_eq!(normalize_repo(listed).as_deref(), Some(*listed));
+            assert_eq!(normalize_repo(native).as_deref(), Some(*native));
+            assert_eq!(release_repo(listed.to_ascii_lowercase()), *native);
+            assert_eq!(release_repo(native.to_string()), *native);
+            // The same package, so that Update replaces what the phone has under this name.
+            let id = |full: &str| derive_pkg_id(full, full.split_once('/').unwrap().1);
+            assert_eq!(id(listed), id(native));
+        }
+        assert_eq!(release_repo("demo/clock".into()), "demo/clock");
     }
 
     #[test]
