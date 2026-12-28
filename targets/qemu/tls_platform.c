@@ -1,6 +1,7 @@
 #include <string.h>
 extern unsigned ticks(void), ticks_per_ms;
-static volatile unsigned *const rng = (void *)0x09003000;
+// Virtio slot 9, in Radio's own page beside the network's slot 8 (tools/run.py).
+static volatile unsigned *const rng = (void *)0x09001200;
 static volatile unsigned *const dma = (void *)0x09005000;
 #define REG(o) rng[(o) / 4]
 int radio_entropy(unsigned char seed[32]) {

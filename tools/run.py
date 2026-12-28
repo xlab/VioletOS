@@ -144,7 +144,7 @@ def machine(image=None, watchdog=False, scenario=0, disk=None, catalogs=(None,No
            "-monitor", "none", "-global","virtio-mmio.force-legacy=false",
            "-netdev","user,id=wifi,restrict=on","-device",
            f"virtio-net-device,netdev={network},bus=virtio-mmio-bus.8,mac=52:54:00:56:00:01", "-no-reboot"]
-    cmd+=["-object","rng-random,id=entropy,filename=/dev/urandom","-device","virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.16"]
+    cmd+=["-object","rng-random,id=entropy,filename=/dev/urandom","-device","virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.9"]
     if peer is not None:
         cmd+=["-netdev","hubport,id=guestport,hubid=0",
               "-netdev","hubport,id=routerport,hubid=0,netdev=wifi",

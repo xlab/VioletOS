@@ -58,6 +58,26 @@
         "size": "0x08000000",
         "what": "open-app memory pool, first block"
       },
+      "surfaces": {
+        "pa": "0x58000000",
+        "size": "0x01000000",
+        "what": "the open apps' two pictures, which Display copies to the screen"
+      },
+      "hotswap": {
+        "pa": "0x59000000",
+        "size": "0x01000000",
+        "what": "programs the Mac hands the 64-bit system (runtime/open/hotswap.rs)"
+      },
+      "graphics_queue": {
+        "pa": "0x5a000000",
+        "size": "0x00200000",
+        "what": "the 64-bit system's GPU service alone: its virtio queue and requests"
+      },
+      "graphics_shared": {
+        "pa": "0x5b000000",
+        "size": "0x01000000",
+        "what": "the 64-bit system's GPU service and Open Runtime: what apps draw, and pictures"
+      },
       "app_pool_high": {
         "pa": "0x60000000",
         "size": "0x10000000",
@@ -116,13 +136,26 @@
       ]
     },
     "network": {
-      "kind": "virtio-mmio net",
+      "kind": "virtio-mmio net, and the random generator at 0x200 (slot 9)",
       "pa": "0x0a001000",
       "size": "0x1000",
       "windows": [
         {
           "owner": "radio",
           "va": "0x09001000",
+          "frames": 1,
+          "rights": "rw"
+        }
+      ]
+    },
+    "graphics": {
+      "kind": "virtio-mmio GPU, where the host has one (the 64-bit system only: services/gpu/virt.rs)",
+      "pa": "0x0a002000",
+      "size": "0x1000",
+      "windows": [
+        {
+          "owner": "gpu",
+          "va": "0x0a000000",
           "frames": 1,
           "rights": "rw"
         }
@@ -134,14 +167,6 @@
       "owner": "radio",
       "pa": "0x09010000",
       "va": "0x09004000",
-      "bits": 12,
-      "frames": 1,
-      "rights": "rw"
-    },
-    {
-      "owner": "radio",
-      "pa": "0x0a002000",
-      "va": "0x09003000",
       "bits": 12,
       "frames": 1,
       "rights": "rw"

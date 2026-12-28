@@ -141,6 +141,33 @@ class Supervisor(unittest.TestCase):
         self.assertEqual(table, sorted(table))
         self.assertEqual(boards.load("qemu")["devices"]["frame_doorbell"]["pa"], "0x09040000")
 
+    def test_the_graphics_chip_is_its_services_alone(self):
+        # Its registers are the GPU service's; the random generator, which was
+        # in that page, is in Radio's own (targets/qemu/tls_platform.c).
+        windows = boards.supervisor_windows(boards.SUPERVISOR.read_text())["qemu"]
+        self.assertEqual([w["owner"] for w in windows if w["pa"] == 0x0a002000], ["gpu"])
+        self.assertEqual([w["owner"] for w in windows if w["pa"] == 0x0a001000], ["radio"])
+        radio = next(w for w in windows if w["pa"] == 0x0a001000)
+        self.assertIn(f"rng = (void *)0x{radio['va'] + 0x200:08x};",
+                      (boards.REPO / "targets/qemu/tls_platform.c").read_text())
+        # Slot 9 of QEMU's bus is that register block: 0x0a000000 + 9 * 0x200.
+        self.assertIn("virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.9\"", (boards.REPO / "tools/run.py").read_text())
+
+    def test_the_graphics_memory_is_where_the_board_file_says(self):
+        # boards.load checks that no other memory of the board is there. The
+        # supervisor takes it between the hot-swap window and the apps' second
+        # pool, the order device memory is handed out in (memory.h).
+        regions = boards.load("qemu")["memory"]["regions"]
+        text = boards.SUPERVISOR.read_text()
+        calls = ["map_device_rights(0x59000000, 0x18000000, 24, seL4_AllRights)",
+                 "map_device_rights(0x5a000000, GPU_DRAM_VA, 21, seL4_AllRights)",
+                 "map_device_rights(0x5b000000, GPU_SHARED_VA, 24, seL4_AllRights)",
+                 "device_untyped(0x60000000, 28)"]
+        places = [text.index(call) for call in calls]
+        self.assertEqual(places, sorted(places))
+        self.assertEqual([(regions[name]["pa"], regions[name]["size"]) for name in ("graphics_queue", "graphics_shared")],
+                         [("0x5a000000", "0x00200000"), ("0x5b000000", "0x01000000")])
+
     def test_windows_are_read_from_each_boards_part_of_the_source(self):
         windows = boards.supervisor_windows(SOURCE)
         key = lambda pa, owner, va, bits=12, frames=1, rights="rw": (pa, owner, va, bits, frames, rights)

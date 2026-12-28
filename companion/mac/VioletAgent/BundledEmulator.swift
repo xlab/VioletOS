@@ -952,7 +952,7 @@ enum BundledEmulatorCommand {
             "-device", "virtio-net-device,netdev=wifi,bus=virtio-mmio-bus.8,mac=52:54:00:56:00:01",
             "-no-reboot",
             "-object", "rng-random,id=entropy,filename=/dev/urandom",
-            "-device", "virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.16",
+            "-device", "virtio-rng-device,rng=entropy,bus=virtio-mmio-bus.9",
             "-drive", "if=none,id=violetdisk,format=raw,file=\(esc(storage.diskURL))",
             "-device", "virtio-blk-device,drive=violetdisk,bus=virtio-mmio-bus.0",
             "-drive", "if=none,id=packages,format=raw,file=\(esc(storage.packagesURL))",

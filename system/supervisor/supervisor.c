@@ -196,6 +196,10 @@ enum { FINGERPRINT = FILES + 1, FP_SLOT_STORAGE = 5,
 // a GPU backend (Fogona --gpu-firmware). Owns GPU MMIO, SMMU CB0, and the
 // 48 MiB GPU DRAM window; Open Runtime talks to it over OPEN_SLOT_GPU + a
 // 64 KiB shared window for /dev/dri/renderD128 (drm/msm).
+// The 64-bit emulated board has the same component with another process, a
+// virtio-gpu driver (services/gpu/virt.rs). There GPU_MMIO_VA is one page of
+// virtio-mmio slots, GPU_DRAM_VA the graphics memory (open_runtime), and
+// there is no interrupt.
 enum { GPU = FINGERPRINT + 1, OPEN_SLOT_GPU = 28, GPU_SLOT_IRQ = 2,
        GPU_SLOT_NOTE = 3,
        GPU_IRQ_GIC = 209, GPU_IRQ_BADGE = 1u << 24,
@@ -1094,8 +1098,14 @@ static struct device_page devices[] = {
     // Display never touches it otherwise (services/display/process.rs BELL_UART).
     {DISPLAY, 0x09040000, 0x09840000, 0},
 #endif
+    // Radio's page has the network (slot 8) and the random generator (slot 9,
+    // at 0x200: targets/qemu/tls_platform.c).
     {STORAGE, 0x0a000000, 0x0a000000, 0}, {RADIO, 0x0a001000, 0x09001000, 0},
-    {RADIO, 0x0a002000, 0x09003000, 0},   {0, 0x0a003000, 0x0a003000, 0},
+#if VM_AARCH64 && !defined(VIOLET_FOGONA)
+    // Slot 16: the graphics chip, where the host has one (GPU_MMIO_VA).
+    {GPU, 0x0a002000, 0x0a000000, 0},
+#endif
+    {0, 0x0a003000, 0x0a003000, 0},
     {TOUCH, 0x49000000, 0x09005000, 0},   {RADIO, 0x49001000, 0x09000000, 0},
     {POWER, 0x49002000, 0x09000000, 0},
     // The device root key blob (tools/root_key.py), for Storage alone.
@@ -1940,6 +1950,28 @@ static void open_runtime(void) {
   device_attrs = 0;
   check(seL4_CNode_Copy(t->caps, OPEN_SLOT_HOTSWAP, OPEN_BITS, seL4_CapInitThreadCNode, WINDOW_FIRST, SEL4_DEPTH,
                         seL4_CanRead));
+  // The graphics memory of services/gpu/virt.rs, cached (the host reads the
+  // same memory), never executable: 2 MiB of the service's own at GPU_DRAM_VA,
+  // for the queue and its requests, then 16 MiB it shares with the Open
+  // Runtime (GPU_SHARED_VA, OPEN_GPU_SHARED there), for what apps draw and for
+  // pictures. The Open Runtime needs no mark that it is mapped: the service
+  // says there is a chip only if it runs, and then it is.
+  if (procs[GPU].task.pd) {
+    enum { OPEN_GPU_SHARED = 0x19000000, GPU_SHARED_VA = GPU_DRAM_VA + 0x01000000 };
+    mapping = &procs[GPU].task;
+    device_attrs = seL4_ARM_PageCacheable;
+    map_device_rights(0x5a000000, GPU_DRAM_VA, 21, seL4_AllRights);
+    map_device_rights(0x5b000000, GPU_SHARED_VA, 24, seL4_AllRights);
+    device_attrs = 0;
+    for (unsigned k = 0; k < WINDOW_COUNT; k++) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH, seL4_CapInitThreadCNode, WINDOW_FIRST + k,
+                            SEL4_DEPTH, seL4_AllRights));
+      check(seL4_ARM_Page_Map(copy, t->pd, OPEN_GPU_SHARED + k * WINDOW_STEP, seL4_AllRights,
+                              seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
+    }
+    mapping = t;
+  }
 #endif
   give_pm(PM_SLOT_POOL + 1, device_untyped(0x60000000, 28));
 #endif
@@ -2442,6 +2474,11 @@ static void wire(void) {
       }
     }
   }
+#if defined(VIOLET_QEMU) && VM_AARCH64 && !defined(VIOLET_FOGONA)
+  // The emulated board's driver needs the graphics memory, which open_runtime
+  // does not map if memory was short for a capability table.
+  if (procs[OPEN_RT].task.cap_bits != OPEN_BITS || procs[PROCMGR].task.cap_bits != PROCMGR_BITS) procs[GPU].package = 0;
+#endif
   if (procs[GPU].package && procs[OPEN_RT].package) {
     prepare_process(GPU);
     procs[GPU].ep = create(ram, seL4_EndpointObject);
@@ -2482,9 +2519,13 @@ static void wire(void) {
         map_shared(frame, &procs[OPEN_RT].task, OPEN_GPU_WINDOW + i * PAGE, seL4_AllRights);
       }
     }
+#if !defined(VIOLET_QEMU) || defined(VIOLET_FOGONA)
+    // Display copies to the screen with the Adreno. The emulated board's
+    // chip has nothing for it.
     if (procs[DISPLAY].task.pd) {
       grant(&procs[DISPLAY].task, DISPLAY_SLOT_GPU, procs[GPU].ep, DISPLAY, false);
     }
+#endif
   }
   if (procs[AUDIO].package) {
     // Only Runtime calls Audio. On the handset Audio reaches the PMIC through Power.
