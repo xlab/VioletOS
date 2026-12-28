@@ -75,8 +75,8 @@ pub struct Synth {
     player: Player,
     began: Instant,
     kept: Settings,
-    /// The fingers that came down on the tray, and what they typed there.
-    fingers: Vec<(u16, Option<Typed>)>,
+    /// The fingers that came down on the tray.
+    fingers: Vec<u16>,
     /// The phone tells several fingers apart.
     several: bool,
     /// A field has the caret, and the application is in front.
@@ -140,7 +140,7 @@ impl Synth {
 
     /// The look of the phone may have changed.
     pub fn dress(&mut self) {
-        self.board.dark(fp::look().dark);
+        self.board.dark(fp::look().dark, self.seen);
         (self.stale, self.more) = (true, true);
     }
 
@@ -153,28 +153,23 @@ impl Synth {
 
     // ---------------------------------------------------------------- fingers and keys
 
-    /// What a finger typed as it came down.
-    pub fn typed_by(&self, finger: u16) -> Option<Typed> {
-        self.fingers.iter().find(|(other, _)| *other == finger)?.1
-    }
-
     /// A finger of several. Returns what it types.
     pub fn finger(&mut self, kind: u16, finger: u16, x: i32, y: i32) -> Option<Typed> {
         let now = self.at(Instant::now());
         let (id, x, y) = (finger.into(), x as f32, (y - TOP) as f32);
         let mut typed = None;
-        let known = self.fingers.iter().any(|(other, _)| *other == finger);
+        let known = self.fingers.contains(&finger);
         match kind {
             device::MT_DOWN if y >= 0.0 => {
                 typed = self.board.down(id, x, y, now);
-                self.fingers.push((finger, typed));
+                self.fingers.push(finger);
                 if self.board.held(id).is_some() {
                     fp::feel::haptic("tick");
                 }
             }
             device::MT_MOVE if known => self.board.moved(id, x, y, now),
             device::MT_UP if known => {
-                self.fingers.retain(|(other, _)| *other != finger);
+                self.fingers.retain(|other| *other != finger);
                 self.board.up(id, now);
             }
             _ => return None,

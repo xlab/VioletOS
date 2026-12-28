@@ -392,6 +392,16 @@ impl Pane {
     }
 }
 
+/// The field as it was before a finger wrote in it.
+struct Before {
+    finger: u16,
+    /// When the note was changed last.
+    changed: i64,
+    text: String,
+    /// The system took the finger for a swipe Home.
+    swiped: bool,
+}
+
 struct Notes {
     /// The touch being handled was sampled at this time (`Event::t_us`): for the list's speed.
     stamp: u64,
@@ -436,6 +446,8 @@ struct Notes {
     kb_on: bool,
     /// Where the foot of the list or the note stood in the last frame drawn.
     drawn_foot: Option<f32>,
+    /// What the last key of Synth wrote over, as long as nothing else has changed.
+    before: Option<Before>,
     /// The list, or a long note, as it moves on its own (fp::scroll: thrown, past an end and
     /// back, caught by a finger).
     flow: fp::scroll::Scroller,
@@ -476,6 +488,7 @@ impl Notes {
             pane: None,
             kb_on: false,
             drawn_foot: None,
+            before: None,
             stamp: 0,
             flow: fp::scroll::Scroller::new(1.0, 0.0),
             spare: None,
@@ -793,6 +806,7 @@ impl Notes {
         // also while the keyboard moves the text is drawn at once, and the edge's spare is old now
         self.drawn_foot = None;
         self.spare_ready = false;
+        self.before = None;
         let (text, sentences) = match self.page {
             Page::Edit(i) => (&self.book.notes[i].2, true),
             Page::List => (&self.search, false),
@@ -1265,6 +1279,9 @@ impl Notes {
 
     /// The application came to the front, or left it: Synth plays only there.
     fn in_front(&mut self, value: i32) {
+        if value == device::FOCUS_LOST {
+            self.take_back();
+        }
         match &mut self.synth {
             Some(synth) if value == device::FOCUS_GAINED && self.typing => synth.show(),
             Some(synth) if value == device::FOCUS_LOST => synth.leave(),
@@ -1349,21 +1366,21 @@ impl Notes {
         }
     }
 
-    /// Takes back what a finger typed at the lower edge, where a swipe Home began with it.
-    fn take_back(&mut self, typed: Typed) {
-        let text = match self.page {
-            Page::Edit(i) => &self.book.notes[i].2,
-            Page::List => &self.search,
-        };
-        match typed {
-            Typed::Space if text.ends_with(' ') => self.input(Key::Back),
-            Typed::Return if text.ends_with('\n') => self.input(Key::Back),
-            Typed::FullStop if text.ends_with(". ") => {
-                self.input(Key::Back);
-                self.input(Key::Back);
-                self.input(Key::Typed(' '));
+    /// Takes back what a finger typed at the lower edge when it was the beginning of the swipe Home
+    /// that led away from here. (One that stayed was a tap on a key.)
+    fn take_back(&mut self) {
+        let Some(before) = self.before.take().filter(|before| before.swiped) else { return };
+        match self.page {
+            Page::Edit(i) => {
+                (self.book.notes[i].1, self.book.notes[i].2) = (before.changed, before.text);
+                self.save();
+                self.relay();
+                self.follow_caret();
             }
-            _ => {}
+            Page::List => {
+                self.search = before.text;
+                self.tell_synth();
+            }
         }
     }
 
@@ -1640,13 +1657,21 @@ impl Notes {
         // (one that is down has to be told of its end, wherever that is)
         let takes = self.typing && self.pane.is_none() || e.kind != device::MT_DOWN;
         let Some(synth) = self.synth.as_mut().filter(|_| takes) else { return false };
-        let swipe = if e.kind == device::MT_UP && e.value < 0 { synth.typed_by(e.code) } else { None };
         let typed = synth.finger(e.kind, e.code, e.x, e.y);
-        self.write(typed);
-        if let Some(typed) = swipe {
-            self.take_back(typed);
+        if e.kind == device::MT_DOWN {
+            let before = typed.map(|_| {
+                let (changed, text) = match self.page {
+                    Page::Edit(i) => (self.book.notes[i].1, self.book.notes[i].2.clone()),
+                    Page::List => (0, self.search.clone()),
+                };
+                Before { finger: e.code, changed, text, swiped: false }
+            });
+            self.write(typed);
+            self.before = before;
+        } else if let Some(before) = self.before.as_mut().filter(|before| before.finger == e.code && e.kind == device::MT_UP) {
+            before.swiped = e.value < 0;
         }
-        typed.is_some() || swipe.is_some()
+        typed.is_some()
     }
 
     /// The application left the front in the middle of something: let go of it.
@@ -2246,6 +2271,17 @@ mod tests {
         assert!(played.compared > 60, "{}", played.compared);
     }
 
+    /// A finger goes down on a key, and the system takes it for a swipe Home.
+    fn taken(played: &mut Played, act: Act) {
+        played.finger(device::MT_DOWN, 2, act);
+        played.owed |= played.notes.finger(&device::Event { kind: device::MT_UP, code: 2, x: 0, y: 0, value: -1, t_us: 0 });
+    }
+
+    fn home(played: &mut Played) {
+        played.notes.let_go();
+        played.notes.in_front(device::FOCUS_LOST);
+    }
+
     #[test]
     fn a_swipe_home_from_the_lowest_keys_writes_nothing() {
         let _look = dressed(&[("keyboard", "synth")]);
@@ -2254,18 +2290,69 @@ mod tests {
             for act in [Act::Space, Act::Return, Act::Signs] {
                 played.notes.book.notes[0].2 = text.into();
                 played.notes.relay();
-                played.finger(device::MT_DOWN, 2, act);
+                played.notes.book.notes[0].1 = 7;
+                taken(&mut played, act);
                 assert_eq!(played.text() == text, act == Act::Signs);
-                played.owed |= played.notes.finger(&device::Event { kind: device::MT_UP, code: 2, x: 0, y: 0, value: -1, t_us: 0 });
-                assert_eq!(played.text(), text, "{act:?}");
+                home(&mut played);
+                assert_eq!((played.text(), played.notes.book.notes[0].1), (text, 7), "{act:?}");
+                assert_eq!(Book::load(&played.notes.base).unwrap().notes[0].2, text);
+                played.notes.in_front(device::FOCUS_GAINED);
             }
         }
-        // what another finger wrote since then stays
-        played.finger(device::MT_DOWN, 0, Act::Space);
-        played.finger(device::MT_DOWN, 1, key('a'));
-        let text = played.text().to_string();
-        played.owed |= played.notes.finger(&device::Event { kind: device::MT_UP, code: 0, x: 0, y: 0, value: -1, t_us: 0 });
-        assert_eq!(played.text(), text);
+        // a full note took nothing, and nothing is taken from it
+        for (end, act) in [("a  ", Act::Space), ("a ", Act::Space), ("a\n", Act::Return)] {
+            let text = format!("{}{end}", "x".repeat(NOTE_MAX - end.len()));
+            played.notes.book.notes[0].2 = text.clone();
+            played.notes.relay();
+            taken(&mut played, act);
+            home(&mut played);
+            assert!(played.text() == text, "{act:?}");
+            played.notes.in_front(device::FOCUS_GAINED);
+        }
+        // in the search it is the same
+        played.notes.page = Page::List;
+        played.notes.search = "ra".into();
+        played.notes.relay();
+        taken(&mut played, Act::Space);
+        assert_eq!(played.notes.search, "ra ");
+        home(&mut played);
+        assert_eq!(played.notes.search, "ra");
+    }
+
+    #[test]
+    fn a_tap_that_only_looked_like_a_swipe_home_stays_in_the_note() {
+        let _look = dressed(&[("keyboard", "synth")]);
+        // the thumb rolls up a little on the space bar, and the phone stays here
+        let mut played = Played::note("rolls", "one");
+        taken(&mut played, Act::Space);
+        assert_eq!(played.text(), "one ");
+        for c in "two".chars() {
+            played.finger(device::MT_DOWN, 0, key(c));
+            played.finger(device::MT_UP, 0, key(c));
+        }
+        home(&mut played);
+        assert_eq!(played.text(), "one two");
+        // a key that writes nothing, or a hardware keyboard, comes after it too
+        played.notes.in_front(device::FOCUS_GAINED);
+        taken(&mut played, Act::Space);
+        played.finger(device::MT_DOWN, 0, Act::Shift);
+        played.finger(device::MT_UP, 0, Act::Shift);
+        home(&mut played);
+        assert_eq!(played.text(), "one two ");
+        played.notes.in_front(device::FOCUS_GAINED);
+        taken(&mut played, Act::Return);
+        played.notes.hardware(Key::Typed('x'), false);
+        played.notes.hardware(Key::Back, false);
+        home(&mut played);
+        assert_eq!(played.text(), "one two \n");
+        // and what was written in one note never comes into another
+        played.notes.in_front(device::FOCUS_GAINED);
+        taken(&mut played, Act::Space);
+        let other = played.notes.book.notes[1].2.clone();
+        played.notes.close(0.0);
+        played.notes.open(1);
+        home(&mut played);
+        assert_eq!((played.text(), &played.notes.book.notes[1].2), ("one two \n ", &other));
     }
 
     #[test]

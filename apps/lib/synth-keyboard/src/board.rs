@@ -239,8 +239,13 @@ impl Board {
         self.wire.voice(settings.voice);
     }
 
-    pub fn dark(&mut self, dark: bool) {
+    /// The evening comes slowly where it is seen, else at once.
+    pub fn dark(&mut self, dark: bool, seen: bool) {
         self.dark = dark;
+        if !seen {
+            self.night = dark as u8 as f32;
+            self.changed.all = true;
+        }
     }
 
     /// The field takes what is typed as it is: no capitals and full stops by themselves.
@@ -1222,6 +1227,19 @@ mod tests {
         board.frame(3000.0);
         assert_eq!(board.changed().len(), 1);
         assert!(board.keys.iter().all(|key| key.layer == 0));
+    }
+
+    #[test]
+    fn the_evening_comes_slowly_only_where_it_is_seen() {
+        let mut board = Board::new(Settings::default(), false, 0.0);
+        board.frame(0.0);
+        board.dark(true, true);
+        board.frame(16.0);
+        assert!(board.night > 0.0 && board.night < 0.5);
+        board.dark(false, false);
+        assert_eq!(board.night, 0.0);
+        board.frame(32.0);
+        assert_eq!((board.night, board.changed().len()), (0.0, 1));
     }
 
     #[test]
