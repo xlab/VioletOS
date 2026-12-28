@@ -51,8 +51,15 @@ impl Echo {
                 sum[i] += out[i] * feedback[i];
             }
         }
+        // For each side Chrome lets the delay's glide go on, by a block each time. So with two sides it
+        // goes twice as fast, and the right side is ahead.
         let mut delays = [[0.0; BLOCK]; 2];
         self.delay.block(start, &mut delays[0]);
+        if self.wide {
+            self.delay.block(start, &mut delays[1]);
+        } else {
+            delays[1] = delays[0];
+        }
         if is_loud(&sum) {
             self.until = start + (RING + BLOCK) as u64;
         }
@@ -60,13 +67,6 @@ impl Echo {
             self.out = [[0.0; BLOCK]; 2];
             self.filter = Filter::NEW;
             return;
-        }
-        // For each side Chrome lets the delay's glide go on, by a block each time. So with two sides it
-        // goes twice as fast, and the right side is ahead.
-        if self.wide {
-            self.delay.block(start, &mut delays[1]);
-        } else {
-            delays[1] = delays[0];
         }
         let ring = &mut self.ring[self.at..self.at + BLOCK];
         for (i, y) in ring.iter_mut().enumerate() {
@@ -87,5 +87,24 @@ impl Echo {
                 out[i] = a + place.fract() * (b - a);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_delay_gets_to_its_time_as_fast_in_silence_as_with_sound() {
+        let delay = |input| {
+            let mut echo = Echo::new();
+            echo.widen();
+            echo.delay = echo.delay.glide(0.375, 0.0, 0.08);
+            for block in 0..40 {
+                echo.run(block * BLOCK as u64, &[[input; BLOCK]; 2], &[0.0; BLOCK]);
+            }
+            echo.delay.value()
+        };
+        assert!(delay(0.0) == delay(0.5) && delay(0.0) > 0.34, "{} {}", delay(0.0), delay(0.5));
     }
 }

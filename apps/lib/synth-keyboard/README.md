@@ -1,8 +1,10 @@
 # synth-keyboard
 
-Keyboard, synth (`../src`) in Rust, for a system that has no browser. It has no dependencies, opens
-no file or device and never asks for the time: a phone gives it fingers and the time, and gets
-pictures, sound and typed keys back.
+[Keyboard, synth](https://trylle.com/xlab/keyboard-synth) in Rust, for a system that has no browser. The
+design is Aditya Raotole's: [the original](https://adityaraotole.com/play/keyboard-synth).
+
+The crate has no dependencies, opens no file or device and never asks for the time: a phone gives it
+fingers and the time, and gets pictures, sound and typed keys back.
 
 ```rust
 let mut board = Board::new(Settings::default(), dark, 0.0);
@@ -16,6 +18,9 @@ board.frame(now);
 for area in board.changed() { board.draw(&mut look, &mut pixels, stride, area); }
 ```
 
+Both work without it, but the first keys come faster when `look.ahead(night)` and `engine.prepare()` were
+called before, each until it returns false.
+
 | Folder | |
 | --- | --- |
 | `src` | The keyboard. `lib.rs` says which module is the port of which file |
@@ -24,4 +29,4 @@ for area in board.changed() { board.draw(&mut look, &mut pixels, stride, area); 
 | `reference` | Records the original in a browser: `node record.mjs` writes to `reference/out` |
 | `tests` | Compare the port with those recordings, and leave out what was not recorded |
 
-VioletOS has a copy of `src` and `assets` in `apps/lib/synth-keyboard`.
+VioletOS has a copy of `src`, `assets` and this file in `apps/lib/synth-keyboard`.

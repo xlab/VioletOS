@@ -133,6 +133,9 @@ impl Engine {
     }
 
     /// Does one more small step of what makes the first sounds cheaper. False when there is none left.
+    /// Without it all sounds the same. But the first sound of a shape, such as a chord or a note of
+    /// WAVES, computes tables while it is asked for: that takes as long as some four blocks of 512
+    /// frames. So go through it before the first key, if there is time.
     pub fn prepare(&mut self) -> bool {
         self.band.tables.prepare() || self.hall.prepare()
     }

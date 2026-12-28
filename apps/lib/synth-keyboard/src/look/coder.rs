@@ -101,11 +101,13 @@ impl Coder for Reader<'_> {
 pub struct Rows {
     /// The row above, and one pixel beyond it, as green and how red and blue differ from it.
     above: Vec<[i32; 3]>,
+    /// Otherwise red, green and blue are the same everywhere, and only green is written.
+    colored: bool,
 }
 
 impl Rows {
-    pub fn new(width: usize) -> Rows {
-        Rows { above: vec![[0; 3]; width + 1] }
+    pub fn new(width: usize, colored: bool) -> Rows {
+        Rows { above: vec![[0; 3]; width + 1], colored }
     }
 
     /// Reads a row into `row`, or writes what is there.
@@ -124,11 +126,14 @@ impl Rows {
             let busy = (left[0] - corner[0]).abs() + (up[0] - corner[0]).abs() + (up[0] - next[0]).abs();
             let situation = if flat { GREEN - 1 } else { class(busy) };
             if let Some(green) = coder.say(0, situation, (!as_guessed).then(|| off(0))) {
-                let far = class(green.abs()).min(2);
-                let situation = GREEN + class(left[1].abs() + up[1].abs()) * 3 + far;
-                let red = coder.say(1, situation, Some(off(1))).unwrap_or(0);
-                let situation = GREEN + OTHER + class((left[2] - up[2]).abs() + red.abs()) * 3 + far;
-                let blue = coder.say(2, situation, Some(off(2))).unwrap_or(0);
+                let (mut red, mut blue) = (0, 0);
+                if self.colored {
+                    let far = class(green.abs()).min(2);
+                    let situation = GREEN + class(left[1].abs() + up[1].abs()) * 3 + far;
+                    red = coder.say(1, situation, Some(off(1))).unwrap_or(0);
+                    let situation = GREEN + OTHER + class((left[2] - up[2]).abs() + red.abs()) * 3 + far;
+                    blue = coder.say(2, situation, Some(off(2))).unwrap_or(0);
+                }
                 here = [guess[0] + green, guess[1] + red, guess[2] + blue];
             } else {
                 here = guess;

@@ -138,6 +138,8 @@ pub struct Board {
     flips: Vec<Flip>,
     once: bool,
     lock: bool,
+    /// Shift was switched off by hand: the next letter is small, also where a sentence begins.
+    small: bool,
     shift_at: f64,
     fingers: Vec<Finger>,
     tapped: Option<(u8, f64)>,
@@ -191,6 +193,7 @@ impl Board {
             flips: Vec::new(),
             once: false,
             lock: false,
+            small: false,
             shift_at: f64::MIN,
             fingers: Vec::new(),
             tapped: None,
@@ -264,6 +267,7 @@ impl Board {
         if added.is_empty() && same == self.letters.len() {
             return;
         }
+        self.small = false;
         let rest = &self.letters[same..];
         let after = rest.iter().rev().zip(added.iter().rev()).take_while(|(letter, c)| letter.c == **c).count();
         let (removed, added) = (rest.len() - after, &added[..added.len() - after]);
@@ -292,7 +296,7 @@ impl Board {
     /// The next letter begins a sentence.
     fn capital(&self) -> bool {
         let mut before = self.before_caret().rev().peekable();
-        if self.plain {
+        if self.plain || self.small {
             return false;
         }
         match before.peek() {
@@ -515,6 +519,7 @@ impl Board {
                 } else {
                     self.once = !self.once;
                 }
+                self.small = !self.once && !self.lock;
                 self.shift_at = now;
             }
             Act::Delete => return self.delete(now),
@@ -622,6 +627,14 @@ impl Board {
         self.wire.record(false);
         self.wire.play(false, if self.letters.is_empty() { NOWHERE } else { self.letters.len() as f32 - 0.5 });
         self.lit.clear();
+    }
+
+    /// Another field has the caret: the keyboard begins with small letters.
+    pub fn enter(&mut self) {
+        (self.layer, self.once, self.lock, self.small) = (0, false, false, false);
+        self.flips.clear();
+        self.keys.iter_mut().for_each(|key| key.layer = 0);
+        self.changed.all = true;
     }
 
     /// The keyboard goes away: nothing is held, played or recorded any more.
@@ -829,7 +842,8 @@ impl Board {
     /// The parts of the tray that look different since this was last asked.
     pub fn changed(&mut self) -> Vec<Area> {
         let changed = std::mem::replace(&mut self.changed, NOTHING);
-        if changed.all {
+        // the parts of so many tiles overlap: all at once is less work
+        if changed.all || changed.tiles.iter().filter(|changed| **changed).count() > 9 {
             return vec![Area { x0: 0, y0: 0, x1: look::WIDTH as i32, y1: look::HEIGHT as i32 }];
         }
         let tiles = changed.tiles.iter().zip(0..).filter(|(changed, _)| **changed).map(|(_, tile)| Look::area(tile));
@@ -1159,6 +1173,55 @@ mod tests {
         tap(&mut player, Act::Shift, 5000.0);
         tap(&mut player, Act::Type { letter: 'b', capital: 'B' }, 6000.0);
         assert_eq!(player.text, "a  B");
+    }
+
+    #[test]
+    fn shift_that_is_switched_off_gives_a_small_letter_where_a_sentence_begins() {
+        let mut player = Player::new();
+        let letter = |c: char| Act::Type { letter: c, capital: c.to_ascii_uppercase() };
+        tap(&mut player, Act::Shift, 0.0);
+        tap(&mut player, letter('a'), 500.0);
+        tap(&mut player, Act::Return, 1000.0);
+        tap(&mut player, Act::Shift, 1500.0);
+        tap(&mut player, Act::Shift, 2000.0);
+        tap(&mut player, letter('i'), 2500.0);
+        tap(&mut player, Act::Return, 3000.0);
+        tap(&mut player, letter('b'), 3500.0);
+        assert_eq!(player.text, "A\ni\nB");
+        // a hardware keyboard writes such a letter too, and another field begins as always
+        tap(&mut player, Act::Return, 4000.0);
+        tap(&mut player, Act::Shift, 4500.0);
+        tap(&mut player, Act::Shift, 5000.0);
+        assert_eq!(player.board.hardware(Typed::Letter('n'), 5500.0), Some(Typed::Letter('n')));
+        player.board.enter();
+        assert_eq!(player.board.hardware(Typed::Letter('n'), 6000.0), Some(Typed::Letter('N')));
+    }
+
+    #[test]
+    fn many_tiles_are_drawn_at_once_and_another_field_begins_with_letters() {
+        let mut board = Board::new(Settings::default(), false, 0.0);
+        let point = |act| {
+            let there = Look::area(tile_of(act));
+            ((there.x0 + there.x1) as f32 / 2.0, (there.y0 + there.y1) as f32 / 2.0)
+        };
+        let q = point(Act::Type { letter: 'q', capital: 'Q' });
+        let mut frames = |board: &mut Board, from: f64| {
+            (0..60).map(|i| (board.frame(from + f64::from(i) * 16.0), board.changed().len()).1).max().unwrap()
+        };
+        frames(&mut board, 0.0);
+        assert_eq!(board.changed().len(), 0);
+        let (x, y) = point(Act::Signs);
+        board.down(0, x, y, 1000.0);
+        board.up(0, 1010.0);
+        // its own part and those of the first caps, then one for all
+        assert!(frames(&mut board, 1010.0) <= 10);
+        assert_eq!(board.down(1, q.0, q.1, 2000.0), Some(Typed::Letter('1')));
+        board.leave(2010.0);
+        board.enter();
+        assert_eq!(board.down(1, q.0, q.1, 3000.0), Some(Typed::Letter('Q')));
+        board.frame(3000.0);
+        assert_eq!(board.changed().len(), 1);
+        assert!(board.keys.iter().all(|key| key.layer == 0));
     }
 
     #[test]

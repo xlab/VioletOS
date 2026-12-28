@@ -90,6 +90,14 @@ impl Param {
         }
     }
 
+    /// Moves what has begun before frame `start` to it, as Chrome does when it looks at a param for the
+    /// first time. A value that was only set is a constant by then.
+    pub fn catch_up(&mut self, start: u64) {
+        if self.len > 1 {
+            self.events[..self.len].iter_mut().for_each(|event| event.time = event.time.max(seconds(start)));
+        }
+    }
+
     /// The value of the last computed frame.
     pub fn value(&self) -> f32 {
         self.value as f32
@@ -143,15 +151,14 @@ impl Param {
     /// All events are over: the value stays from now on.
     fn settles(&mut self, now: f64) -> bool {
         let last = self.events[self.len - 1];
-        if last.time + 1.5 * BLOCK as f64 / HZ >= now {
+        let is_over = match last.how {
+            How::Glide { constant, .. } => last.time + 1.5 * BLOCK as f64 / HZ < now && has_arrived(self.value as f32, &last, constant, now),
+            _ => self.len == 1 && last.time < now,
+        };
+        if !is_over {
             return false;
         }
-        if let How::Glide { constant, .. } = last.how {
-            if !has_arrived(self.value as f32, &last, constant, now) {
-                return false;
-            }
-            self.value = last.value as f64;
-        }
+        self.value = last.value as f64;
         self.len = 0;
         true
     }
@@ -189,10 +196,13 @@ impl Param {
         let (target, begin) = (event.value as f64, event.time * HZ);
         let gap = self.value - target;
         let gap = if begin <= frame && frame < begin + 1.0 { gap * (-(frame / HZ - event.time) / constant).exp() } else { gap * keep };
+        if out.is_empty() {
+            // The next event begins with this frame, and goes on from where the glide is by now.
+            self.value = target + gap;
+            return;
+        }
         if has_arrived((target + gap) as f32, event, constant, frame / HZ) {
-            if !out.is_empty() {
-                self.value = target;
-            }
+            self.value = target;
             return out.fill(event.value);
         }
         if self.rounds {
@@ -205,9 +215,7 @@ impl Param {
             return;
         }
         fall(event.value, gap, keep, out);
-        if !out.is_empty() {
-            self.value = target + gap * keep.powi(out.len() as i32 - 1);
-        }
+        self.value = target + gap * keep.powi(out.len() as i32 - 1);
     }
 }
 
@@ -287,6 +295,22 @@ mod tests {
         for (i, y) in values(param, 50).into_iter().enumerate() {
             let expected = 135.0 * (46.0f64 / 135.0).powf((i as f64 / (0.09 * HZ)).min(1.0));
             assert!((y as f64 - expected).abs() < 1e-3, "{i}: {y} {expected}");
+        }
+    }
+
+    #[test]
+    fn a_knob_that_turns_with_every_block_does_not_slow_its_glide() {
+        for param in [Param::new(0.0), Param::new(0.0).rounded()] {
+            let once = values(param.glide(1.0, 0.0, 0.08), 60);
+            let mut again = param;
+            for (n, once) in once.as_chunks::<BLOCK>().0.iter().enumerate() {
+                let start = (n * BLOCK) as u64;
+                again = again.glide(1.0, seconds(start), 0.08);
+                let mut some = [0.0; BLOCK];
+                again.block(start, &mut some);
+                // Where the time of a turn is rounded down the glide waits for one frame, as in Chrome.
+                assert!((once[0] - some[0]).abs() < 5e-4, "{n}: {} {}", once[0], some[0]);
+            }
         }
     }
 

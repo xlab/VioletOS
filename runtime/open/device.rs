@@ -2502,7 +2502,8 @@ impl Runtime {
         for id in 0..16usize {
             if !seen[id] {
                 if let Some((px, py)) = self.shell.mt_slots[id].take() {
-                    self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_SLOT_UP, code: id as u16, x: px, y: py, value: active_count });
+                    let value = if holding == Some(id as u8) { SLOT_TAKEN } else { active_count };
+                    self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_SLOT_UP, code: id as u16, x: px, y: py, value });
                 }
             }
         }
@@ -2597,6 +2598,12 @@ impl Runtime {
     /// The first finger's change for app `i`, and its slot event (`slot`: where Display names it
     /// and no slot snapshot says the same) for an app that asked for several fingers.
     fn tell(&mut self, i: usize, kind: u16, x: i32, y: i32, slot: Option<u8>, now: u64) {
+        let value = i32::from(kind != EVENT_TOUCH_UP);
+        self.tell_value(i, kind, x, y, slot, value, now);
+    }
+
+    /// The same, with the `value` of the slot event.
+    fn tell_value(&mut self, i: usize, kind: u16, x: i32, y: i32, slot: Option<u8>, value: i32, now: u64) {
         let t = now / 1000;
         self.event(i, InputEvent { timestamp_us: t, kind, code: 0, x, y, value: 0 });
         let Some(slot) = slot.filter(|_| self.apps[i].as_ref().is_some_and(|a| a.multitouch)) else { return };
@@ -2607,11 +2614,11 @@ impl Runtime {
             _ => EVENT_TOUCH_SLOT_UP,
         };
         self.shell.mt_slots[slot as usize] = down.then_some((x, y));
-        self.event(i, InputEvent { timestamp_us: t, kind, code: slot as u16, x, y, value: i32::from(down) });
+        self.event(i, InputEvent { timestamp_us: t, kind, code: slot as u16, x, y, value });
     }
 
     /// The contact waiting in the edge strip is not the app's after all, and the app has its
-    /// press already: the lift, where the finger was last.
+    /// press already: the lift, where the finger was last. (A slot's lift says it: `SLOT_TAKEN`.)
     fn edge_lift(&mut self, now: u64) {
         if !core::mem::take(&mut self.shell.edge_told) {
             return;
@@ -2620,7 +2627,7 @@ impl Runtime {
         let (x, y) = self.shell.last_xy;
         // (a slot snapshot may have named the press since: the lift goes to whichever slot has it)
         let slot = self.shell.edge_slot.filter(|&id| self.shell.mt_slots[id as usize].is_some());
-        self.tell(i, EVENT_TOUCH_UP, x, y, slot, now);
+        self.tell_value(i, EVENT_TOUCH_UP, x, y, slot, SLOT_TAKEN, now);
     }
 
     pub fn event(&mut self, i: usize, e: InputEvent) {

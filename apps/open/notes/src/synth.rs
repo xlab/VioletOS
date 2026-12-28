@@ -1,6 +1,9 @@
 //! The Synth keyboard (Settings › Keyboard) at the foot of the screen, in place of the standard
 //! one. What it does, how it looks and how it sounds is the crate `synth-keyboard`; here it gets
 //! its place, its fingers and its clock.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use synth_keyboard::board::{Board, Settings, Typed};
@@ -29,24 +32,55 @@ const TICK: Duration = Duration::from_millis(15);
 const KEPT: &str = "keyboard.synth";
 /// The one finger of a phone that does not tell several apart.
 const ONE: u16 = 0;
+/// Pictures for later are unpacked for so long at a time.
+const AHEAD: Duration = Duration::from_millis(2);
 
 /// Synth is the keyboard that is chosen in Settings.
 pub fn chosen() -> bool {
     fp::look().is("keyboard", "synth")
 }
 
+/// Synth while a thread makes it: unpacking its picture takes longer than a frame.
+pub struct Making {
+    wanted: Arc<AtomicBool>,
+    thread: JoinHandle<Synth>,
+}
+
+impl Making {
+    pub fn start() -> Option<Making> {
+        let wanted = Arc::new(AtomicBool::new(false));
+        let asked = wanted.clone();
+        let thread = thread::Builder::new().name("synth".into()).spawn(move || {
+            let mut synth = Synth::new();
+            while !asked.load(Ordering::Relaxed) && synth.ahead() {}
+            synth
+        });
+        Some(Making { wanted, thread: thread.ok()? })
+    }
+
+    /// Waits until it can be shown, and no longer.
+    pub fn take(self) -> Option<Synth> {
+        self.wanted.store(true, Ordering::Relaxed);
+        self.thread.join().ok()
+    }
+}
+
 pub struct Synth {
     board: Board,
     look: Look,
+    /// There are pictures to unpack that will be needed later.
+    more: bool,
     /// The tray as it was last drawn, all of it, to be put wherever it stands.
     tray: Vec<u32>,
     player: Player,
     began: Instant,
     kept: Settings,
-    /// The fingers that came down on the tray.
-    fingers: Vec<u16>,
+    /// The fingers that came down on the tray, and what they typed there.
+    fingers: Vec<(u16, Option<Typed>)>,
     /// The phone tells several fingers apart.
     several: bool,
+    /// A field has the caret, and the application is in front.
+    seen: bool,
     /// The letters of the field that are played: their places, and how brightly they are lit.
     lit: Vec<(usize, f32)>,
     /// Its picture is not as it should be now, or will not be at some time.
@@ -61,18 +95,30 @@ impl Synth {
         let mut board = Board::new(kept, fp::look().dark, 0.0);
         board.lead(LEAD.as_secs_f64() * 1000.0);
         let look = Look::open(synth_keyboard::LOOK).expect("the picture is a part of this program");
-        let mut synth = Synth { board, look, tray: vec![0; WIDTH * ROWS as usize], player: Player::start(), began: now, kept, fingers: Vec::new(), several: false, lit: Vec::new(), stale: true, next: now };
+        let mut synth = Synth { board, look, more: true, tray: vec![0; WIDTH * ROWS as usize], player: Player::start(), began: now, kept, fingers: Vec::new(), several: false, seen: false, lit: Vec::new(), stale: true, next: now };
         synth.frame(now);
         synth
+    }
+
+    /// Unpacks one more picture that will be needed later. False when all are there.
+    fn ahead(&mut self) -> bool {
+        self.more = self.look.ahead(if fp::look().dark { 1.0 } else { 0.0 });
+        self.more
     }
 
     fn at(&self, now: Instant) -> f64 {
         now.saturating_duration_since(self.began).as_secs_f64() * 1000.0
     }
 
-    /// The field has the caret.
+    /// Another field has the caret.
+    pub fn enter(&mut self) {
+        self.board.enter();
+    }
+
+    /// The field has the caret, and the application is in front.
     pub fn show(&mut self) {
         self.several = violet::enable_multitouch();
+        (self.seen, self.stale) = (true, true);
     }
 
     /// The fingers belong to somebody else now.
@@ -84,6 +130,7 @@ impl Synth {
 
     /// The field has lost the caret, or the application has left the front.
     pub fn leave(&mut self) {
+        self.seen = false;
         self.board.leave(self.at(Instant::now()));
         self.let_go();
         if std::mem::take(&mut self.several) {
@@ -94,7 +141,7 @@ impl Synth {
     /// The look of the phone may have changed.
     pub fn dress(&mut self) {
         self.board.dark(fp::look().dark);
-        self.stale = true;
+        (self.stale, self.more) = (true, true);
     }
 
     /// What is in the field. In one that searches there are no sentences.
@@ -106,22 +153,28 @@ impl Synth {
 
     // ---------------------------------------------------------------- fingers and keys
 
+    /// What a finger typed as it came down.
+    pub fn typed_by(&self, finger: u16) -> Option<Typed> {
+        self.fingers.iter().find(|(other, _)| *other == finger)?.1
+    }
+
     /// A finger of several. Returns what it types.
     pub fn finger(&mut self, kind: u16, finger: u16, x: i32, y: i32) -> Option<Typed> {
         let now = self.at(Instant::now());
         let (id, x, y) = (finger.into(), x as f32, (y - TOP) as f32);
         let mut typed = None;
+        let known = self.fingers.iter().any(|(other, _)| *other == finger);
         match kind {
             device::MT_DOWN if y >= 0.0 => {
-                self.fingers.push(finger);
                 typed = self.board.down(id, x, y, now);
+                self.fingers.push((finger, typed));
                 if self.board.held(id).is_some() {
                     fp::feel::haptic("tick");
                 }
             }
-            device::MT_MOVE if self.fingers.contains(&finger) => self.board.moved(id, x, y, now),
-            device::MT_UP if self.fingers.contains(&finger) => {
-                self.fingers.retain(|other| *other != finger);
+            device::MT_MOVE if known => self.board.moved(id, x, y, now),
+            device::MT_UP if known => {
+                self.fingers.retain(|(other, _)| *other != finger);
                 self.board.up(id, now);
             }
             _ => return None,
@@ -153,9 +206,9 @@ impl Synth {
         self.stale = true;
         self.sound();
         // (not while a knob turns: every change is written to the storage)
-        if self.fingers.is_empty() && self.board.settings() != self.kept {
-            self.kept = self.board.settings();
-            violet::sys(&format!("set {KEPT} {}", written(&self.kept)));
+        let settings = self.board.settings();
+        if self.fingers.is_empty() && settings != self.kept && keep(&settings) {
+            self.kept = settings;
         }
     }
 
@@ -177,6 +230,8 @@ impl Synth {
         }
         self.sound();
         self.stale |= typed.is_some() || self.board.playing();
+        let until = Instant::now() + AHEAD;
+        while self.more && self.fingers.is_empty() && self.ahead() && Instant::now() < until {}
         typed
     }
 
@@ -184,9 +239,14 @@ impl Synth {
     pub fn next(&self) -> Instant {
         let now = Instant::now();
         let again = self.board.next_again().map(|at| self.began + milliseconds(at));
-        let tick = self.board.running().then(|| now + TICK);
+        let tick = (self.board.running() || self.more && self.fingers.is_empty()).then(|| now + TICK);
         let first = [again, tick].into_iter().flatten().fold(self.next, Instant::min);
         if self.stale { now } else { first }
+    }
+
+    /// Nothing on it moves: what changes by itself, as a bird that blinks, comes at its own pace.
+    pub fn rests(&self) -> bool {
+        !self.stale
     }
 
     /// The letters of the field that are played in this frame.
@@ -203,7 +263,8 @@ impl Synth {
             return Vec::new();
         }
         self.stale = self.board.frame(self.at(now));
-        self.next = now + milliseconds(self.board.next_change());
+        // (the birds blink only where somebody can see it)
+        self.next = now + if self.seen { milliseconds(self.board.next_change()) } else { Duration::from_secs(86_400) };
         self.lit = self.board.lit(self.at(now)).collect();
         let mut parts = Vec::new();
         for area in self.board.changed() {
@@ -255,6 +316,11 @@ fn milliseconds(ms: f64) -> Duration {
 fn inset(row: i32) -> f32 {
     let up = (CORNER - row as f32 - 0.5).max(0.0);
     CORNER - (CORNER * CORNER - up * up).max(0.0).sqrt()
+}
+
+/// Only the application in front may do it.
+fn keep(settings: &Settings) -> bool {
+    violet::sys(&format!("set {KEPT} {}", written(settings))) == "ok"
 }
 
 /// The voice and the knobs as one word: a setting has no spaces.

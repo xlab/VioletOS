@@ -1,11 +1,13 @@
 //! The pictures of the keyboard. The original shades every pixel by looking for the horizon in
 //! many directions, which takes a phone's processor seconds. `bake` has done that beforehand:
-//! `look.bin` holds the keyboard at rest by day and in the evening, and for every key how the
-//! picture around it changes at a few depths. Here they are only mixed.
+//! `look.bin` holds the keyboard at rest by day and in the evening, for every key how the picture
+//! around it changes at a few depths, and what keys that touch change together. Here they are only
+//! mixed.
 pub mod coder;
 
 use crate::layout::{Kind, Tile, KNOBS, LAYOUT, TILES, TOP};
 use coder::{Reader, Rows, Tables, SITUATIONS, SYMBOLS};
+use std::ops::Range;
 
 /// The size of the pictures in pixels.
 pub const WIDTH: usize = 720;
@@ -25,6 +27,11 @@ pub const TRAY: [[u8; 3]; 2] = [[0xd2, 0xd5, 0xda], [0x24, 0x24, 0x26]];
 pub const DEPTHS: [f32; 8] = [-0.06, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.35];
 /// The place of 0 in `DEPTHS`.
 pub const REST: usize = 1;
+/// The shares of the travel at which keys that touch are baked together, by day and in the evening,
+/// whose shadows are longer and harder. Nothing is to be said about them while one is at 0.
+pub const TOGETHER: [&[f32]; 2] = [&[0.0, 0.6, 1.0, 1.35], &[0.0, 0.5, 0.8, 1.0, 1.35]];
+/// How many of these are not 0, at the most.
+const STAGES: usize = TOGETHER[1].len() - 1;
 /// The angles at which a knob's dimple is baked, evenly from `-TURN` to `TURN`.
 pub const ANGLES: usize = 64;
 pub const TURN: f32 = 2.45;
@@ -85,22 +92,28 @@ pub enum Shown {
     /// Its lean in x or y when it is pressed.
     Lean { tile: usize, axis: usize },
     Dimple { knob: usize, angle: usize },
-    /// Two tiles that touch, both pressed: what is not the sum of each alone.
-    Both(usize),
+    /// Two tiles that touch, at two of `TOGETHER` that are not 0: what is not the sum of each alone.
+    Both { pair: usize, depths: [usize; 2] },
+    /// All tiles in `ROUND` at one of `TOGETHER`: what is not the sum of the above.
+    Corner { corner: usize, depth: usize },
 }
 
 /// The pairs of tiles that can shade each other.
 pub const PAIRS: usize = pairs().0;
-pub static TOUCHING: [(u8, u8); PAIRS] = {
-    let (n, all) = pairs();
-    let mut some = [(0, 0); PAIRS];
-    let mut i = 0;
-    while i < n {
-        some[i] = all[i];
+pub static TOUCHING: [(u8, u8); PAIRS] = first(pairs().1);
+
+/// The points where three or four keys meet, and the keys there, one of them twice where it is three.
+pub const CORNERS: usize = corners().0;
+pub static ROUND: [[u8; 4]; CORNERS] = first(corners().1);
+
+const fn first<T: Copy, const N: usize, const ALL: usize>(all: [T; ALL]) -> [T; N] {
+    let (mut first, mut i) = ([all[0]; N], 0);
+    while i < N {
+        first[i] = all[i];
         i += 1;
     }
-    some
-};
+    first
+}
 
 const fn pairs() -> (usize, [(u8, u8); 200]) {
     const fn touch(a: f32, a_size: f32, b: f32, b_size: f32) -> bool {
@@ -123,8 +136,39 @@ const fn pairs() -> (usize, [(u8, u8); 200]) {
     (n, pairs)
 }
 
+const fn corners() -> (usize, [[u8; 4]; 80]) {
+    // the keys stand on halves of a key's width; a tile that does not move is `TILES`
+    const fn key(x: usize, y: usize) -> u8 {
+        let (x, y) = (x as f32 / 2.0 + 0.25, y as f32 - 0.5);
+        let mut tile = 0;
+        while tile < TILES {
+            let Tile { x: left, y: top, w, h, kind, .. } = LAYOUT[tile];
+            if x > left && x < left + w && y > top && y < top + h {
+                return if matches!(kind, Kind::Disc | Kind::Black) { tile as u8 } else { TILES as u8 };
+            }
+            tile += 1;
+        }
+        TILES as u8
+    }
+    let (mut n, mut corners, mut at) = (0, [[0; 4]; 80], 0);
+    while at < 80 {
+        let (x, y) = (at % 20, at / 20);
+        at += 1;
+        if x == 0 {
+            continue;
+        }
+        let keys = [key(x - 1, y), key(x, y), key(x - 1, y + 1), key(x, y + 1)];
+        let all = keys[0] < TILES as u8 && keys[1] < TILES as u8 && keys[2] < TILES as u8 && keys[3] < TILES as u8;
+        if all && (keys[0] != keys[1] || keys[2] != keys[3]) {
+            corners[n] = keys;
+            n += 1;
+        }
+    }
+    (n, corners)
+}
+
 const OF_TILE: usize = 2 * DEPTHS.len() + 2;
-const OF_LIGHT: usize = 1 + TILES * OF_TILE + KNOBS.len() * ANGLES + PAIRS;
+const OF_LIGHT: usize = 1 + TILES * OF_TILE + KNOBS.len() * ANGLES + PAIRS * STAGES * STAGES + CORNERS * STAGES;
 /// Pictures in the file.
 pub const COUNT: usize = 2 * OF_LIGHT;
 /// The bytes of the coder's odds.
@@ -140,7 +184,8 @@ impl Shown {
             Shown::Cap { tile, depth } => 1 + tile * OF_TILE + DEPTHS.len() + depth,
             Shown::Lean { tile, axis } => 1 + tile * OF_TILE + 2 * DEPTHS.len() + axis,
             Shown::Dimple { knob, angle } => tiles + knob * ANGLES + angle,
-            Shown::Both(pair) => tiles + KNOBS.len() * ANGLES + pair,
+            Shown::Both { pair, depths: [a, b] } => tiles + KNOBS.len() * ANGLES + (pair * STAGES + a - 1) * STAGES + b - 1,
+            Shown::Corner { corner, depth } => tiles + KNOBS.len() * ANGLES + PAIRS * STAGES * STAGES + corner * STAGES + depth - 1,
         };
         place + if evening { OF_LIGHT } else { 0 }
     }
@@ -148,8 +193,8 @@ impl Shown {
 
 /// The file begins with this, then the check of all that follows: the odds of the pictures' coder,
 /// the length of each picture and the pictures. A picture begins with its place: left, top, width
-/// and height.
-pub const NAME: [u8; 8] = *b"SYNTHLK1";
+/// and height, 16 bits each.
+pub const NAME: [u8; 8] = *b"SYNTHLK2";
 
 /// A number that is another when the file is damaged.
 pub fn check(bytes: &[u8]) -> u32 {
@@ -170,58 +215,104 @@ pub const STEP: f32 = 2.0;
 pub const LEAN_STEP: f32 = 0.5;
 /// The weight of a change that is wholly there. A lean's is a quarter of it.
 const WHOLE: f32 = 128.0;
+/// White, black and shade turn darker or brighter by nearly the same in red, green and blue: by so
+/// many 256ths more, by day and in the evening. Most changes are only that and are baked as one
+/// number a pixel.
+pub const TONES: [[i16; 3]; 2] = [[-1, 0, -2], [10, 0, -8]];
+/// Added to the left of a picture that has colours of its own.
+pub const COLORED: u16 = 1 << 15;
 
-/// The most of the changes that is kept, in bytes. In one light a letter's are 170 KB, the space
-/// key's 760 KB.
-const KEPT: usize = 4 << 20;
+/// The most of the changes that is kept, in bytes. All of one light are less: 5.0 MB in the evening,
+/// 3.9 MB by day.
+const KEPT: usize = 5 << 20;
+
+/// How much brighter each pixel is, or its red, green and blue.
+enum Values {
+    Tone(Vec<i8>),
+    Color(Vec<[i8; 3]>),
+}
 
 /// Changes of the picture, only from the first to the last in each row.
 struct Change {
     area: Area,
-    /// Where each row begins, and where its first is in `values`; one more says where they end.
-    rows: Vec<(u16, u32)>,
-    values: Vec<[i8; 3]>,
+    /// Where each row begins, and where its first is in `values`; one more says where they end. The
+    /// largest picture, of the space key, has 51000 pixels.
+    rows: Vec<(u16, u16)>,
+    values: Values,
     /// The drawing that used it last.
     used: u32,
 }
 
 impl Change {
     fn read(tables: &Tables, bytes: &[u8]) -> Change {
-        let (area, bytes) = place(bytes);
+        let (area, colored, bytes) = place(bytes);
         let width = (area.x1 - area.x0) as usize;
-        let (mut reader, mut rows) = (Reader::new(tables, bytes), Rows::new(width));
-        let mut change = Change { area, rows: Vec::with_capacity((area.y1 - area.y0) as usize + 1), values: Vec::new(), used: 0 };
+        let (mut reader, mut rows) = (Reader::new(tables, bytes), Rows::new(width, colored));
+        let mut places = Vec::with_capacity((area.y1 - area.y0) as usize + 1);
+        let (mut tones, mut colors) = (Vec::new(), Vec::new());
         let mut row = vec![[0; 3]; width];
         for _ in area.y0..area.y1 {
             rows.next(&mut reader, &mut row);
             let first = row.iter().position(|value| *value != [0; 3]).unwrap_or(0);
             let end = row.iter().rposition(|value| *value != [0; 3]).map_or(0, |last| last + 1);
-            change.rows.push((area.x0 as u16 + first as u16, change.values.len() as u32));
-            change.values.extend(row[first..end].iter().map(|value| value.map(|value| value as i8)));
+            places.push((area.x0 as u16 + first as u16, (tones.len() + colors.len()) as u16));
+            if colored {
+                colors.extend(row[first..end].iter().map(|value| value.map(|value| value as i8)));
+            } else {
+                tones.extend(row[first..end].iter().map(|value| value[1] as i8));
+            }
         }
-        change.rows.push((0, change.values.len() as u32));
-        change.values.shrink_to_fit();
-        change
+        places.push((0, (tones.len() + colors.len()) as u16));
+        tones.shrink_to_fit();
+        colors.shrink_to_fit();
+        Change { area, rows: places, values: if colored { Values::Color(colors) } else { Values::Tone(tones) }, used: 0 }
     }
 
     fn size(&self) -> usize {
-        self.values.len() * 3 + self.rows.len() * 8
+        let values = match &self.values {
+            Values::Tone(values) => values.len(),
+            Values::Color(values) => values.len() * 3,
+        };
+        values + self.rows.len() * 4
     }
 
-    fn row(&self, y: i32) -> Option<(usize, &[[i8; 3]])> {
+    /// The column where a row begins, and which of the values it has.
+    fn row(&self, y: i32) -> Option<(usize, Range<usize>)> {
         let y = usize::try_from(y - self.area.y0).ok()?;
         let (&(x, from), &(_, to)) = (self.rows.get(y)?, self.rows.get(y + 1)?);
-        Some((usize::from(x), self.values.get(from as usize..to as usize)?))
+        Some((usize::from(x), from.into()..to.into()))
     }
 }
 
-/// The place at the beginning of a picture, which is nowhere when it is not a possible one.
-fn place(bytes: &[u8]) -> (Area, &[u8]) {
+/// Adds a row of a change to the sums of one that begins at the column `left`, and returns which of
+/// them.
+fn add_row<Sum, Value>(sums: &mut [Sum], left: usize, x: usize, values: &[Value], add: impl Fn(&mut Sum, &Value)) -> Range<usize> {
+    // without what lies to the left of the sums
+    let values = values.get(left.saturating_sub(x)..).unwrap_or(&[]);
+    let from = x.saturating_sub(left).min(sums.len());
+    let to = (from + values.len()).min(sums.len());
+    sums[from..to].iter_mut().zip(values).for_each(|(sum, value)| add(sum, value));
+    from..to
+}
+
+/// The place at the beginning of a picture, which is nowhere when it is not a possible one, and
+/// whether it has colours of its own.
+fn place(bytes: &[u8]) -> (Area, bool, &[u8]) {
     let nowhere = Area { x0: 0, y0: 0, x1: 0, y1: 0 };
-    let Some((place, rest)) = bytes.split_first_chunk::<8>() else { return (nowhere, &[]) };
-    let [x, y, w, h] = [0, 2, 4, 6].map(|i| i32::from(u16::from_le_bytes([place[i], place[i + 1]])));
+    let Some((place, rest)) = bytes.split_first_chunk::<8>() else { return (nowhere, false, &[]) };
+    let [x, y, w, h] = [0, 2, 4, 6].map(|i| u16::from_le_bytes([place[i], place[i + 1]]));
+    let colored = x & COLORED != 0;
+    let [x, y, w, h] = [x & !COLORED, y, w, h].map(i32::from);
     let area = Area { x0: x, y0: y, x1: x + w, y1: y + h };
-    if area.and(ALL) == area { (area, rest) } else { (nowhere, &[]) }
+    if area.and(ALL) == area { (area, colored, rest) } else { (nowhere, false, &[]) }
+}
+
+/// A change that a drawing adds: which one, how much of it, and the rows where it is.
+struct Part {
+    place: usize,
+    weight: i16,
+    top: i32,
+    bottom: i32,
 }
 
 pub struct Look {
@@ -231,13 +322,15 @@ pub struct Look {
     tables: Tables,
     /// By day and in the evening, empty until it is needed.
     rest: [Vec<u32>; 2],
-    changes: Vec<Option<Change>>,
+    changes: Vec<Option<Box<Change>>>,
     /// The bytes of all changes that are kept.
     kept: usize,
     drawings: u32,
-    /// The changes that a drawing adds, and how much of each; by day first.
-    parts: [Vec<(usize, i16)>; 2],
-    sums: Vec<[i16; 3]>,
+    /// The changes that a drawing adds, from the top; by day first.
+    parts: [Vec<Part>; 2],
+    /// Of a row: what the parts add in brightness, and in colours of their own.
+    tones: Vec<i16>,
+    colors: Vec<[i16; 3]>,
     evening: Vec<u32>,
 }
 
@@ -270,7 +363,8 @@ impl Look {
             kept: 0,
             drawings: 0,
             parts: [Vec::with_capacity(64), Vec::with_capacity(64)],
-            sums: vec![[0; 3]; WIDTH],
+            tones: vec![0; WIDTH],
+            colors: vec![[0; 3]; WIDTH],
             evening: vec![0; WIDTH],
         })
     }
@@ -329,114 +423,197 @@ impl Look {
     /// Lists the changes that a state makes in an area.
     fn choose(&mut self, light: usize, area: Area, state: &State) {
         let Look { parts, begins, .. } = self;
-        let mut add = |shown: Shown, share: f32| {
+        changes(light, area, state, |shown, share| {
             let place = shown.place(light == 1);
             // no state needs more, and with a change of a byte it stays in 16 bits
             let weight = (share.clamp(-1.5, 1.5) * WHOLE).round() as i16;
             if weight != 0 && begins[place] < begins[place + 1] {
-                parts[light].push((place, weight));
+                parts[light].push(Part { place, weight, top: 0, bottom: 0 });
             }
-        };
-        let down = |tile: usize| state.keys[tile].down.clamp(DEPTHS[0], DEPTHS[DEPTHS.len() - 1]);
-        for (tile, key) in state.keys.iter().enumerate() {
-            if Look::area(tile).and(area).is_empty() {
-                continue;
-            }
-            // between the two nearest depths
-            let down = down(tile);
-            let depth = DEPTHS[1..DEPTHS.len() - 1].iter().take_while(|depth| **depth <= down).count();
-            let part = (down - DEPTHS[depth]) / (DEPTHS[depth + 1] - DEPTHS[depth]);
-            for (depth, share) in [(depth, 1.0 - part), (depth + 1, part)] {
-                add(Shown::Down { tile, depth }, share);
-                if key.layer > 0 {
-                    add(Shown::Cap { tile, depth }, share);
-                }
-            }
-            let full = full_lean(&LAYOUT[tile]);
-            for axis in 0..2 {
-                add(Shown::Lean { tile, axis }, key.lean[axis] / full[axis] * (LEAN_STEP / STEP));
-            }
-            if let Some(knob) = LAYOUT[tile].knob {
-                let turn = (key.angle.clamp(-TURN, TURN) + TURN) / (2.0 * TURN) * (ANGLES - 1) as f32;
-                let angle = turn as usize;
-                add(Shown::Dimple { knob: knob.into(), angle }, 1.0 - turn.fract());
-                add(Shown::Dimple { knob: knob.into(), angle: (angle + 1).min(ANGLES - 1) }, turn.fract());
-            }
+        });
+    }
+
+    /// Unpacks what a drawing needs and is not there yet.
+    fn read(&mut self, light: usize) {
+        self.read_rest(light);
+        for part in 0..self.parts[light].len() {
+            let place = self.parts[light][part].place;
+            let area = self.read_change(place);
+            (self.parts[light][part].top, self.parts[light][part].bottom) = (area.y0, area.y1);
         }
-        for (pair, &(a, b)) in TOUCHING.iter().enumerate() {
-            let both = down(a.into()).min(down(b.into()));
-            if both > 0.0 && !Look::area(a.into()).and(Look::area(b.into())).and(area).is_empty() {
-                add(Shown::Both(pair), both);
-            }
+        self.parts[light].sort_unstable_by_key(|part| part.top);
+    }
+
+    fn read_rest(&mut self, light: usize) {
+        if self.rest[light].is_empty() {
+            self.rest[light] = read_rest(&self.tables, self.picture(Shown::Rest.place(light == 1)));
         }
     }
 
-    /// Unpacks what a drawing needs and is not there yet, and lets go of what was not used for long.
-    fn read(&mut self, light: usize) {
-        let bytes = (*self.bytes).as_ref();
-        let picture = |place: usize| bytes.get(self.begins[place] as usize..self.begins[place + 1] as usize).unwrap_or(&[]);
-        if self.rest[light].is_empty() {
-            self.rest[light] = read_rest(&self.tables, picture(Shown::Rest.place(light == 1)));
+    /// Unpacks a change if it is not there, lets go of what was not used for long, and returns its area.
+    fn read_change(&mut self, place: usize) -> Area {
+        if self.changes[place].is_none() {
+            let change = Box::new(Change::read(&self.tables, self.picture(place)));
+            self.kept += change.size();
+            self.changes[place] = Some(change);
         }
-        for &(place, _) in &self.parts[light] {
-            let change = &mut self.changes[place];
-            if change.is_none() {
-                self.kept += change.insert(Change::read(&self.tables, picture(place))).size();
-            }
-            if let Some(change) = change {
-                change.used = self.drawings;
-            }
-        }
+        let drawings = self.drawings;
+        let area = self.changes[place].as_mut().map_or(ALL, |change| {
+            change.used = drawings;
+            change.area
+        });
         while self.kept > KEPT {
-            let ages = self.changes.iter().enumerate().filter_map(|(place, change)| Some((self.drawings.wrapping_sub(change.as_ref()?.used), place)));
+            let ages = self.changes.iter().enumerate().filter_map(|(place, change)| Some((drawings.wrapping_sub(change.as_ref()?.used), place)));
             let Some((1.., oldest)) = ages.max() else { break };
             self.kept -= self.changes[oldest].take().map_or(0, |change| change.size());
         }
+        area
+    }
+
+    /// A picture as it is in the file, empty when there is nothing to say.
+    fn picture(&self, place: usize) -> &[u8] {
+        (*self.bytes).as_ref().get(self.begins[place] as usize..self.begins[place + 1] as usize).unwrap_or(&[])
+    }
+
+    /// Unpacks one more of the pictures that will be needed by day or in the evening, at last the
+    /// other light at rest, and returns whether there was one. For moments when nothing else is to
+    /// be done: without it the first press of a key and the first change of the caps wait for theirs.
+    pub fn ahead(&mut self, night: f32) -> bool {
+        let light = usize::from(night > 0.5);
+        // what the last drawing used may go now
+        self.drawings = self.drawings.wrapping_add(1);
+        let missing = |place: &usize| self.changes[*place].is_none() && self.begins[*place] < self.begins[*place + 1];
+        if self.rest[light].is_empty() {
+            self.read_rest(light);
+        } else if let Some(place) = (light * OF_LIGHT + 1..(light + 1) * OF_LIGHT).find(missing) {
+            self.read_change(place);
+        } else if self.rest[1 - light].is_empty() {
+            self.read_rest(1 - light);
+        } else {
+            return false;
+        }
+        true
     }
 
     /// A row of the picture in one light, from the column `left`.
     fn row(&mut self, light: usize, left: usize, y: i32, out: &mut [u32]) {
-        let rest = &self.rest[light][y as usize * WIDTH + left..][..out.len()];
-        let sums = &mut self.sums[..out.len()];
-        let (mut first, mut end) = (out.len(), 0);
-        for &(place, weight) in &self.parts[light] {
-            let Some((x, values)) = self.changes[place].as_ref().and_then(|change| change.row(y)) else { continue };
-            // where it begins in `out`, without what lies to the left of that
-            let values = values.get(left.saturating_sub(x)..).unwrap_or(&[]);
-            let from = x.saturating_sub(left).min(sums.len());
-            let to = (from + values.len()).min(sums.len());
-            if from == to {
-                continue;
+        out.copy_from_slice(&self.rest[light][y as usize * WIDTH + left..][..out.len()]);
+        let (tones, colors) = (&mut self.tones[..out.len()], &mut self.colors[..out.len()]);
+        let (mut changed, mut colored) = (out.len()..0, false);
+        for part in self.parts[light].iter().take_while(|part| part.top <= y).filter(|part| y < part.bottom) {
+            let Some(change) = &self.changes[part.place] else { continue };
+            let Some((x, values)) = change.row(y) else { continue };
+            if changed.is_empty() {
+                tones.fill(0);
             }
-            if end == 0 {
-                sums.fill([0; 3]);
-            }
-            (first, end) = (first.min(from), end.max(to));
-            for (sum, value) in sums[from..to].as_flattened_mut().iter_mut().zip(values.as_flattened()) {
-                *sum = sum.saturating_add(i16::from(*value) * weight);
+            let weight = part.weight;
+            let some = match &change.values {
+                Values::Tone(all) => add_row(tones, left, x, all.get(values).unwrap_or(&[]), |sum, value| *sum = sum.saturating_add(i16::from(*value) * weight)),
+                Values::Color(all) => {
+                    if !std::mem::replace(&mut colored, true) {
+                        colors.fill([0; 3]);
+                    }
+                    add_row(colors, left, x, all.get(values).unwrap_or(&[]), |sum, value| (0..3).for_each(|k| sum[k] = sum[k].saturating_add(i16::from(value[k]) * weight)))
+                }
+            };
+            if !some.is_empty() {
+                changed = changed.start.min(some.start)..changed.end.max(some.end);
             }
         }
-        if end == 0 {
-            out.copy_from_slice(rest);
+        if changed.is_empty() {
             return;
         }
-        out[..first].copy_from_slice(&rest[..first]);
-        out[end..].copy_from_slice(&rest[end..]);
-        for ((out, rest), sum) in out[first..end].iter_mut().zip(&rest[first..end]).zip(&sums[first..end]) {
-            let [red, green, blue] = [16, 8, 0].map(|shift| (rest >> shift & 255) as i32);
-            // a step is 2 levels and wholly there at 128
-            let add = |color: i32, sum: i16| (color + ((i32::from(sum) + 32) >> 6)).clamp(0, 255) as u32;
-            *out = 0xff00_0000 | add(red, sum[0]) << 16 | add(green, sum[1]) << 8 | add(blue, sum[2]);
+        let (out, tones) = (out[changed.clone()].iter_mut(), &tones[changed.clone()]);
+        // sums are in 64ths of a level
+        let levels = |sum: i16| sum.saturating_add(32) >> 6;
+        let more = TONES[light];
+        let toned = |tone: i16| more.map(|more| i32::from(levels(tone) + (levels(tone) * more + 128 >> 8)));
+        if colored {
+            for ((out, tone), color) in out.zip(tones).zip(&colors[changed]) {
+                let (tone, color) = (toned(*tone), color.map(|sum| i32::from(levels(sum))));
+                *out = brighter(*out, [tone[0] + color[0], tone[1] + color[1], tone[2] + color[2]]);
+            }
+        } else {
+            out.zip(tones).for_each(|(out, tone)| *out = brighter(*out, toned(*tone)));
         }
     }
 }
 
+/// A pixel with so many levels more of red, green and blue.
+#[inline(always)]
+fn brighter(pixel: u32, more: [i32; 3]) -> u32 {
+    let add = |shift: u32, more: i32| ((pixel >> shift & 255) as i32 + more).clamp(0, 255) as u32;
+    0xff00_0000 | add(16, more[0]) << 16 | add(8, more[1]) << 8 | add(0, more[2])
+}
+
+/// The pictures that a state adds to the one at rest in a light, 0 or 1, where they can be seen in
+/// an area, and how much of each.
+pub fn changes(light: usize, area: Area, state: &State, mut add: impl FnMut(Shown, f32)) {
+    let downs = state.keys.map(|key| key.down.clamp(DEPTHS[0], DEPTHS[DEPTHS.len() - 1]));
+    for (tile, key) in state.keys.iter().enumerate() {
+        if Look::area(tile).and(area).is_empty() {
+            continue;
+        }
+        let (depth, part) = between(&DEPTHS, downs[tile]);
+        for (depth, share) in [(depth, 1.0 - part), (depth + 1, part)] {
+            add(Shown::Down { tile, depth }, share);
+            if key.layer > 0 {
+                add(Shown::Cap { tile, depth }, share);
+            }
+        }
+        let full = full_lean(&LAYOUT[tile]);
+        for axis in 0..2 {
+            add(Shown::Lean { tile, axis }, key.lean[axis] / full[axis] * (LEAN_STEP / STEP));
+        }
+        if let Some(knob) = LAYOUT[tile].knob {
+            let turn = (key.angle.clamp(-TURN, TURN) + TURN) / (2.0 * TURN) * (ANGLES - 1) as f32;
+            let angle = turn as usize;
+            add(Shown::Dimple { knob: knob.into(), angle }, 1.0 - turn.fract());
+            add(Shown::Dimple { knob: knob.into(), angle: (angle + 1).min(ANGLES - 1) }, turn.fract());
+        }
+    }
+    for (pair, &(a, b)) in TOUCHING.iter().enumerate() {
+        let (a, b) = (usize::from(a), usize::from(b));
+        if !(downs[a] > 0.0 && downs[b] > 0.0) || Look::area(a).and(Look::area(b)).and(area).is_empty() {
+            continue;
+        }
+        // Of the four nearest states only three, those next to the diagonal: the shadow between
+        // two keys depends on how much lower one is, and that is the same along it.
+        let ((i, x), (j, y)) = (between(TOGETHER[light], downs[a]), between(TOGETHER[light], downs[b]));
+        let aside = if x > y { [i + 1, j] } else { [i, j + 1] };
+        for (depths, share) in [([i, j], 1.0 - x.max(y)), (aside, (x - y).abs()), ([i + 1, j + 1], x.min(y))] {
+            if !depths.contains(&0) {
+                add(Shown::Both { pair, depths }, share);
+            }
+        }
+    }
+    for (corner, keys) in ROUND.iter().enumerate() {
+        let keys = keys.map(usize::from);
+        let least = keys.iter().map(|key| downs[*key]).fold(DEPTHS[DEPTHS.len() - 1], f32::min);
+        if !(least > 0.0) || keys.iter().map(|key| Look::area(*key)).fold(area, Area::and).is_empty() {
+            continue;
+        }
+        let (depth, part) = between(TOGETHER[light], least);
+        for (depth, share) in [(depth, 1.0 - part), (depth + 1, part)] {
+            if depth > 0 {
+                add(Shown::Corner { corner, depth }, share);
+            }
+        }
+    }
+}
+
+/// The place of the baked depth before this one, and how far it is from there to the next.
+fn between(depths: &[f32], down: f32) -> (usize, f32) {
+    let before = depths[1..depths.len() - 1].iter().take_while(|depth| **depth <= down).count();
+    (before, (down - depths[before]) / (depths[before + 1] - depths[before]))
+}
+
 /// The keyboard at rest.
 fn read_rest(tables: &Tables, bytes: &[u8]) -> Vec<u32> {
-    let (area, bytes) = place(bytes);
+    let (area, colored, bytes) = place(bytes);
     let mut out = vec![0xff00_0000; WIDTH * HEIGHT];
     if area == ALL {
-        let (mut reader, mut rows) = (Reader::new(tables, bytes), Rows::new(WIDTH));
+        let (mut reader, mut rows) = (Reader::new(tables, bytes), Rows::new(WIDTH, colored));
         let mut row = vec![[0; 3]; WIDTH];
         for out in out.chunks_exact_mut(WIDTH) {
             rows.next(&mut reader, &mut row);
@@ -470,27 +647,63 @@ fn mix(a: u32, b: u32, part: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Act;
 
-    /// All pictures of all tiles are needed one after another here, as in hours of typing.
+    #[test]
+    fn keys_meet_in_threes_and_fours() {
+        let keys = |act| crate::layout::tile_of(act) as u8;
+        let letter = |c: char| keys(Act::Type { letter: c, capital: c.to_ascii_uppercase() });
+        assert!(ROUND.contains(&[letter('q'), letter('w'), letter('a'), letter('a')]));
+        assert!(ROUND.contains(&[keys(Act::Shift), letter('z'), keys(Act::Signs), keys(Act::Beat)]));
+        assert!(ROUND.contains(&[letter('m'), keys(Act::Delete), keys(Act::Return), keys(Act::Return)]));
+        for round in &ROUND {
+            for (a, b) in [(0, 1), (0, 2), (1, 3), (2, 3), (0, 3), (1, 2)] {
+                let pair = (round[a].min(round[b]), round[a].max(round[b]));
+                assert!(pair.0 == pair.1 || TOUCHING.contains(&pair), "{round:?}");
+            }
+        }
+    }
+
+    /// All pictures of all tiles are needed one after another here, in both lights.
     #[test]
     fn what_is_unpacked_stays_small_and_comes_back_the_same() {
         let mut look = Look::open(include_bytes!("../assets/look.bin")).unwrap();
-        let mut state = State { night: 1.0, keys: [Key::default(); TILES] };
-        let mut draw = |tile: usize, down: f32, angle: f32| {
+        let mut draw = |night: f32, tile: usize, down: f32, angle: f32| {
+            let mut state = State { night, keys: [Key::default(); TILES] };
+            state.keys[(tile + 1) % TILES].down = 1.0;
             state.keys[tile] = Key { down, lean: full_lean(&LAYOUT[tile]), layer: 1, angle };
             let mut pixels = vec![0; WIDTH * HEIGHT];
             look.draw(&mut pixels, WIDTH, Look::area(tile), &state);
-            state.keys[tile] = Key::default();
             assert!(look.kept <= KEPT);
-            assert_eq!(look.kept, look.changes.iter().flatten().map(Change::size).sum::<usize>());
+            assert_eq!(look.kept, look.changes.iter().flatten().map(|change| change.size()).sum::<usize>());
             pixels
         };
-        let first = draw(14, 0.5, 0.0);
-        for tile in 0..TILES {
-            for (depth, angle) in DEPTHS.into_iter().zip([-2.4, -1.7, -1.0, -0.3, 0.4, 1.1, 1.8, 2.4]) {
-                draw(tile, depth, angle);
+        let first = draw(1.0, 14, 0.5, 0.0);
+        for night in [1.0, 0.0] {
+            for tile in 0..TILES {
+                for (depth, angle) in DEPTHS.into_iter().zip([-2.4, -1.7, -1.0, -0.3, 0.4, 1.1, 1.8, 2.4]) {
+                    draw(night, tile, depth, angle);
+                }
             }
         }
-        assert!(draw(14, 0.5, 0.0) == first);
+        assert!(draw(1.0, 14, 0.5, 0.0) == first);
+    }
+
+    #[test]
+    fn after_unpacking_ahead_nothing_is_unpacked_while_drawing() {
+        let mut look = Look::open(include_bytes!("../assets/look.bin")).unwrap();
+        for (light, night) in [1.0, 0.0].into_iter().enumerate() {
+            while look.ahead(night) {}
+            let whole: usize = look.changes[(1 - light) * OF_LIGHT..][..OF_LIGHT].iter().flatten().map(|change| change.size()).sum();
+            println!("light {}: {whole} bytes of changes, {} are kept", 1 - light, look.kept);
+            assert!(look.kept <= KEPT && look.rest.iter().all(|rest| !rest.is_empty()));
+            let missing = |look: &Look| look.changes.iter().filter(|change| change.is_none()).count();
+            let before = missing(&look);
+            for down in [0.3, 0.9, 1.2] {
+                let key = Key { down, lean: [0.01; 2], layer: 1, angle: down };
+                look.draw(&mut vec![0; WIDTH * HEIGHT], WIDTH, ALL, &State { night, keys: [key; TILES] });
+            }
+            assert_eq!(missing(&look), before);
+        }
     }
 }

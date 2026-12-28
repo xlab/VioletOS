@@ -194,7 +194,8 @@ pub const TEXT: u16 = 8;
 /// A Bluetooth mouse moved: x and y, `code` the wheel, `value` the buttons.
 pub const POINTER: u16 = 9;
 /// Multi-touch contact slot events (`code` = tracking slot id, `x`/`y` = screen pixels,
-/// `value` = active contact count in low byte).
+/// `value` = active contact count in low byte; in a `MT_UP` below 0 when the finger became a
+/// gesture of the system, as the swipe Home).
 pub const MT_DOWN: u16 = 10;
 pub const MT_MOVE: u16 = 11;
 pub const MT_UP: u16 = 12;

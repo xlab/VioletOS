@@ -104,7 +104,7 @@ impl Voice {
 
     /// Adds the block that begins with frame `start` to its bus.
     pub fn run(&mut self, start: u64, tables: &Tables, drums: &mut Block, notes: &mut Stereo) {
-        if self.span.from >= start + BLOCK as u64 {
+        if self.span.from >= start + BLOCK as u64 || self.leaving == Some(0) {
             return;
         }
         let mut sound = [0.0; BLOCK];

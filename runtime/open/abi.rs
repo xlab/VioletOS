@@ -155,6 +155,8 @@ pub const EVENT_POINTER: u16 = 9;
 pub const EVENT_TOUCH_SLOT_DOWN: u16 = 10;
 pub const EVENT_TOUCH_SLOT_MOVE: u16 = 11;
 pub const EVENT_TOUCH_SLOT_UP: u16 = 12;
+/// `value` of an EVENT_TOUCH_SLOT_UP whose finger became a gesture of the system: it was no tap.
+pub const SLOT_TAKEN: i32 = -1;
 
 pub const KEY_VOL_UP: u16 = 1;
 pub const KEY_VOL_DOWN: u16 = 2;

@@ -197,8 +197,17 @@ impl Tone {
         if span.is_empty() {
             return out.fill(0.0);
         }
+        // The start lies between the last block's end and this one's first frame.
+        let is_between = start == self.span.from && self.span.late > 0.0;
+        if is_between {
+            self.hertz.catch_up(start);
+        }
         let mut hertz = [0.0; BLOCK];
         let moves = self.hertz.block(start, &mut hertz);
+        if is_between && !moves && bend.is_none() {
+            // Only for a constant frequency Chrome counts the way from the start to the first frame.
+            self.phase = (self.span.late * self.step(hertz[0]) as f64) as u32;
+        }
         if let Some(bend) = bend {
             hertz.iter_mut().zip(bend).for_each(|(y, x)| *y += x);
         }
@@ -329,6 +338,28 @@ mod tests {
         for (i, y) in sound.into_iter().enumerate() {
             let expected = if (200..1000).contains(&i) { (2.0 * PI * turns(i)).sin() } else { 0.0 };
             assert!((y as f64 - expected).abs() < 1e-5, "{i}: {y} {expected}");
+        }
+    }
+
+    #[test]
+    fn a_tone_that_starts_between_two_blocks_is_on_its_way_only_if_its_frequency_stays() {
+        let start = (BLOCK as f64 - 0.6) / HZ;
+        let tone = Tone::new(Shape::Sine, 1000.0, start, 1.0);
+        let first = |mut tone: Tone, bend: Option<&Block>| {
+            let mut out = [0.0; BLOCK];
+            tone.run(BLOCK as u64, bend, &Tables::new(), &mut out);
+            out
+        };
+        let (steady, bent) = (first(tone, None), first(tone, Some(&[0.0; BLOCK])));
+        // The ramp begins with the block too, and still ends at its time.
+        let ramp = first(tone.to(2000.0, start + 480.0 / HZ), None);
+        let mut ramped = 0.0;
+        for i in 0..BLOCK {
+            let expected = [(i as f64 + 0.6) * 1000.0 / HZ, i as f64 * 1000.0 / HZ, ramped].map(|turns| (2.0 * PI * turns).sin());
+            for (y, expected) in [steady[i], bent[i], ramp[i]].into_iter().zip(expected) {
+                assert!((y as f64 - expected).abs() < 1e-4, "{i}: {y} {expected}");
+            }
+            ramped += 1000.0 * (i as f64 / 479.4).exp2() / HZ;
         }
     }
 }

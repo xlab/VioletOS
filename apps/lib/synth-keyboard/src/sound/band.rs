@@ -247,6 +247,22 @@ mod tests {
     }
 
     #[test]
+    fn a_sound_that_makes_room_before_it_has_begun_is_never_heard() {
+        let mut band = band();
+        for i in 0..MOST {
+            band.note(0, 0.0, (i % 16) as u8, 0);
+        }
+        // A soft hat that comes later in the first block is the quietest when one more note comes.
+        band.drum(0, 60.0 / HZ, 2, 0.05);
+        band.note(0, 0.0, 3, 0);
+        for block in 0..3 {
+            let (drums, _) = run(&mut band, block * BLOCK as u64);
+            assert_eq!(drums, [0.0; BLOCK]);
+        }
+        assert_eq!(band.voices.len(), MOST);
+    }
+
+    #[test]
     fn the_quietest_makes_room_without_a_click() {
         let mut band = band();
         // A chord that has nearly faded, and then as many loud notes as fit without it.
