@@ -703,8 +703,9 @@ impl Keyboard {
         let top = TOP + (drop * fp::SCALE) as i32;
         let r = TRAY_CORNER;
         // (9 Dec, night, the owner: "on the agent screen the keyboard should have a darker tone, because the
-        // agent is dark"; faceplate a9811ff) under the agent's screen, the iPhone's dark keyboard
-        let dark = studio && asked_dark;
+        // agent is dark"; faceplate a9811ff) under the agent's screen, the iPhone's dark keyboard; so
+        // is it wherever the phone's appearance is dark
+        let dark = studio && (asked_dark || look.dark);
         let tray = if dark { DARK.tray } else if studio { 0xFFE8E8E8 } else { ground.recess }; // (as the design renders it: owner-wifi-password's tray rgb 232)
         c.round_rect(Rect::new(0, top, W as i32, top + 2 * r), r as f32, tray);
         c.fill(Rect::new(0, top + r, W as i32, c.bounds().y1), tray);
@@ -791,7 +792,7 @@ impl Keyboard {
             if studio {
                 if let (Some(&(_, x, y, w, h)), Key::Char(ch)) = (all.iter().find(|k| k.0 == key), key) {
                     let text = if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
-                    balloon(c, fonts, x, y + drop, w, h, &text, studio && asked_dark);
+                    balloon(c, fonts, x, y + drop, w, h, &text, dark);
                 }
                 c.set_shift_y(shift);
                 return;
@@ -953,6 +954,21 @@ mod tests {
     }
 
 
+    #[test]
+    fn its_tray_is_dark_where_the_appearance_is() {
+        use crate::faceplate::look::{hold_look, settings_from, wear};
+        let _held = hold_look();
+        let tray = |form: &str, appearance: &str| {
+            wear(settings_from(&[("form", form), ("appearance", appearance)]));
+            let mut screen = Canvas::new(W, crate::H);
+            Keyboard::default().draw(&mut screen, &Fonts::load());
+            screen.get(W as i32 / 2, TOP + 8) & 0xFF
+        };
+        for form in ["faceplate", "studio"] {
+            assert!(tray(form, "light") > 0xC0 && tray(form, "dark") < 0x40, "{form}");
+        }
+        wear(settings_from(&[]));
+    }
 
     #[test]
     fn it_rises_on_the_glide_without_a_bounce_and_the_large_key_moves_with_it() {

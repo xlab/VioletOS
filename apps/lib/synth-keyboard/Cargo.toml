@@ -1,0 +1,9 @@
+[package]
+name = "synth-keyboard"
+version = "1.0.0"
+edition = "2021"
+description = "Keyboard, synth as a keyboard for a phone's system: its look, its little screen, its sound and its keys, without a browser"
+
+# No dependencies: a system takes this folder as it is.
+[dependencies]
+

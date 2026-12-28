@@ -192,6 +192,7 @@ name = "faceplate-notes"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "synth-keyboard",
  "violet",
 ]
 
@@ -734,6 +735,10 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
+
+[[package]]
+name = "synth-keyboard"
+version = "1.0.0"
 
 [[package]]
 name = "themes"

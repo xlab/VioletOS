@@ -6,11 +6,14 @@
 #[allow(dead_code)]
 #[path = "../../store/src/studio.rs"]
 mod studio;
+mod player;
+mod synth;
 
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
+use synth_keyboard::board::Typed;
 use violet::faceplate::{
     self as fp,
     parts::{self, Tone, FULL, H, TOP, W},
@@ -123,10 +126,15 @@ const NOTICE: Duration = Duration::from_millis(4000);
 const MORE_LINES: usize = 1;
 
 /// How much of the screen the keyboard takes when it is `up` (0 to 1): every layer ends
-/// that far above the bottom.
+/// that far above the bottom. Synth is a little higher than the standard one.
 fn keyboard_height(up: f32) -> f32 {
-    keyboard::HEIGHT * up
+    if synth::chosen() { synth::HEIGHT * up } else { keyboard::HEIGHT * up }
 }
+
+/// The colour of a letter while Synth plays it, by day and in the evening.
+const HOT: [violet::Color; 2] = [0xFFF0430C, 0xFFFF5A24];
+/// So far from the edge of its window a letter that is played keeps.
+const LIT_ROOM: f32 = 12.0;
 
 /// The room under the screen's own parts: the bottom safe area, which closes to one small
 /// step as the keyboard comes up (round 18).
@@ -395,6 +403,13 @@ struct Notes {
     search: String,
     typing: bool,
     keys: Keyboard,
+    /// The keyboard chosen in Settings, once it was needed. It rises and falls as `keys` does,
+    /// which is not drawn then.
+    synth: Option<synth::Synth>,
+    /// The lines whose letters were lit in the last frame drawn.
+    lit_lines: Vec<usize>,
+    /// The last frame drawn had the page and, whole and in its place, Synth.
+    stood: bool,
     /// The finger that is down came down on the keyboard.
     on_keys: bool,
     /// How far the list is scrolled, and how far the note in hand.
@@ -441,6 +456,9 @@ impl Notes {
             search: String::new(),
             typing: false,
             keys: Keyboard::with_action("search"),
+            synth: None,
+            lit_lines: Vec::new(),
+            stood: false,
             on_keys: false,
             scroll: 0.0,
             text_scroll: 0.0,
@@ -759,11 +777,70 @@ impl Notes {
             Page::Edit(i) => lay(&self.fonts, fp::t().heading, &self.book.notes[i].2, W - 2.0 * layout::INSET),
             Page::List => Vec::new(),
         };
+        self.tell_synth();
+    }
+
+    /// Synth knows what is in the field that has the caret.
+    fn tell_synth(&mut self) {
+        let (text, sentences) = match self.page {
+            Page::Edit(i) => (&self.book.notes[i].2, true),
+            Page::List => (&self.search, false),
+        };
+        if let Some(synth) = &mut self.synth {
+            synth.text(text, sentences);
+        }
+    }
+
+    /// Takes the keyboard that is chosen in Settings. Synth is made when a field first has the
+    /// caret: many who open Notes only read.
+    fn take_keyboard(&mut self) {
+        if synth::chosen() != self.synth.is_some() {
+            self.on_keys = false;
+            if let Some(mut synth) = self.synth.take() {
+                synth.leave();
+            } else if self.typing {
+                let mut synth = synth::Synth::new();
+                synth.show();
+                self.synth = Some(synth);
+                self.tell_synth();
+            }
+        }
     }
 
     /// Keep the caret, which stands at the end of the text, in view.
     fn follow_caret(&mut self) {
         self.text_scroll = self.most_text_scroll();
+    }
+
+    /// The letters that Synth plays now: their line, their place in the text, and how brightly
+    /// they are lit.
+    fn lit(&self) -> Vec<(usize, std::ops::Range<usize>, f32)> {
+        let (Page::Edit(i), Some(synth)) = (self.page, &self.synth) else { return Vec::new() };
+        let text = &self.book.notes[i].2;
+        let place = |(at, light): (usize, f32)| {
+            let (from, c) = text.char_indices().nth(at)?;
+            let line = self.lines.iter().position(|&(start, end)| (start..end).contains(&from))?;
+            Some((line, from..from + c.len_utf8(), light))
+        };
+        synth.lit().iter().copied().filter_map(place).collect()
+    }
+
+    /// The part of the screen where a line of the note stands now, or stood in the last frame.
+    fn line_bounds(&self, line: usize) -> Rect {
+        let (_, top, foot) = page(self.up());
+        let high = fp::t().heading.line;
+        let y = top + line as f32 * high - fp::snap(self.text_scroll);
+        fp::bounds(0.0, y, W, high).intersect(fp::bounds(0.0, top, W, foot - top))
+    }
+
+    /// Brings a letter that is played into view. True when the note was scrolled for it.
+    fn follow_lit(&mut self) -> bool {
+        let Some((line, ..)) = self.lit().pop().filter(|_| self.down.is_none() && !self.flow.moving()) else { return false };
+        let (_, top, foot) = page(self.up());
+        let high = fp::t().heading.line;
+        let y = line as f32 * high;
+        let to = self.text_scroll.clamp(y + high + LIT_ROOM - (foot - top), (y - LIT_ROOM).max(0.0)).min(self.most_text_scroll());
+        std::mem::replace(&mut self.text_scroll, to) != to
     }
 
     fn draw_note(&self, cv: &mut Canvas, i: usize, typing: bool) {
@@ -784,20 +861,40 @@ impl Notes {
         let mut caret = (layout::INSET, top);
         // the text stands at its offset on whole device pixels, its lines moved with it
         let off = fp::snap(self.text_scroll);
+        let (wanted, lit) = (cv.clip(), self.lit());
         cv.shifted(-fp::px(off), |cv| {
             for (n, &(from, to)) in self.lines.iter().enumerate() {
                 let line = top + n as f32 * heading.line - off;
                 let shown = &text[from.min(text.len())..to.min(text.len())];
-                if line + heading.line > top && line < foot {
+                if fp::bounds(0.0, line, W, heading.line).touches(wanted) {
                     f.label(cv, heading, shown, layout::INSET, line, fp::g().ink_1);
+                    for (_, letter, light) in lit.iter().filter(|(at, ..)| *at == n) {
+                        self.draw_lit(cv, shown, letter.start - from..letter.end - from, line, *light);
+                    }
                 }
-                caret = ((layout::INSET + f.width(heading, shown)).min(W - layout::INSET), line);
+                if n + 1 == self.lines.len() {
+                    caret = ((layout::INSET + f.width(heading, shown)).min(W - layout::INSET), line);
+                }
             }
         });
         if typing {
             // no line round the field: the caret alone says where the text goes on
             cv.fill(fp::bounds(caret.0, caret.1, size::STROKE_HAIR, heading.line), fp::g().accent);
         }
+        cv.set_clip(clip);
+    }
+
+    /// Draws one letter of a line again, in the colour of a letter that is played. The whole line
+    /// is drawn and all but the letter cut off, so that it stands where it stood.
+    fn draw_lit(&self, cv: &mut Canvas, line: &str, letter: std::ops::Range<usize>, top: f32, light: f32) {
+        let heading = fp::t().heading;
+        let left = layout::INSET + self.fonts.width(heading, &line[..letter.start]);
+        let wide = self.fonts.width(heading, &line[..letter.end]) + layout::INSET - left;
+        let clip = cv.clip();
+        cv.set_clip(clip.intersect(fp::bounds(left, top, wide, heading.line)));
+        parts::ground(cv);
+        let ink = fp::g().ink_1;
+        self.fonts.label(cv, heading, line, layout::INSET, top, violet::canvas::mix(ink, HOT[fp::look().dark as usize], light));
         cv.set_clip(clip);
     }
 
@@ -842,9 +939,16 @@ impl Notes {
             Page::Edit(i) => self.draw_note(cv, i, self.typing),
         }
         if self.typing || self.keys.moving() {
-            self.keys.draw(cv, &self.legacy);
+            self.draw_keys(cv);
         } else {
             fp::home_indicator(cv);
+        }
+    }
+
+    fn draw_keys(&self, cv: &mut Canvas) {
+        match &self.synth {
+            Some(synth) => synth.draw(cv, violet::H as i32 - fp::px(keyboard_height(self.keys.up()))),
+            None => self.keys.draw(cv, &self.legacy),
         }
     }
 
@@ -856,6 +960,12 @@ impl Notes {
         }
         if self.typing { self.keys.show() } else { self.keys.hide() }
         self.kb_on = self.typing;
+        // more than the keyboard is different now: the field has its caret, or the note has landed
+        self.drawn_foot = None;
+        self.take_keyboard();
+        if let Some(synth) = &mut self.synth {
+            if self.typing { synth.show() } else { synth.leave() }
+        }
         true
     }
 
@@ -874,6 +984,42 @@ impl Notes {
         // (from a little above, for the caret and the last line's descenders)
         let top = fp::px(was.min(foot) - fp::t().heading.line).max(0);
         Some(violet::Rect::new(0, top, violet::W as i32, violet::H as i32))
+    }
+
+    /// Synth stands in its place, and what changes on the page does not touch it.
+    fn synth_stands(&self) -> bool {
+        self.synth.is_some() && self.typing && self.kb_on && !self.keys.moving() && self.pane.is_none()
+    }
+
+    /// Draws what has changed: the page, or only the letters that are played, and the keys of Synth.
+    /// Returns the parts of the screen to show.
+    fn paint(&mut self, cv: &mut Canvas, page: bool) -> Vec<Rect> {
+        self.sync_keyboard();
+        let stands = self.synth_stands();
+        let keys = self.synth.as_mut().map_or(Vec::new(), |synth| synth.frame(violet::frame::time()));
+        // (at its round corners the page is seen, so both are drawn when these change)
+        let page = self.follow_lit() || page || stands && keys.iter().any(|part| part.y0 <= synth::TOP);
+        let mut shown = Vec::new();
+        if page {
+            let part = self.keyboard_damage();
+            let part = if stands && self.stood { Some(Rect::new(0, 0, violet::W as i32, synth::TOP + synth::CORNERS)) } else { part };
+            self.stood = stands;
+            self.lit_lines = self.lit().into_iter().map(|(line, ..)| line).collect();
+            let part = part.unwrap_or(cv.bounds());
+            draw_within(cv, part, |cv| self.draw(cv));
+            shown.push(part);
+        } else if stands {
+            let lines: Vec<usize> = self.lit().into_iter().map(|(line, ..)| line).collect();
+            let was = std::mem::replace(&mut self.lit_lines, lines);
+            let gone = was.iter().filter(|line| !self.lit_lines.contains(line));
+            shown.extend(gone.chain(&self.lit_lines).map(|line| self.line_bounds(*line)));
+            shown.iter().for_each(|part| draw_within(cv, *part, |cv| self.draw_page(cv)));
+        }
+        if let (true, Some(synth), Some(first)) = (stands, &self.synth, keys.first()) {
+            keys.iter().for_each(|part| synth.draw_part(cv, *part));
+            shown.push(keys.iter().fold(*first, |all, part| all.union(*part)));
+        }
+        shown
     }
 
     fn draw(&mut self, cv: &mut Canvas) {
@@ -922,7 +1068,7 @@ impl Notes {
     fn shot_into(&self, shot: &mut Canvas, i: usize, typing: bool) {
         self.draw_note(shot, i, typing);
         if typing {
-            self.keys.draw(shot, &self.legacy);
+            self.draw_keys(shot);
         } else {
             fp::home_indicator(shot);
         }
@@ -1047,7 +1193,11 @@ impl Notes {
                 dirty = true;
             }
         }
-        if self.typing {
+        if self.typing && self.synth.is_some() {
+            let typed = self.synth.as_mut().and_then(|synth| synth.step());
+            dirty |= typed.is_some();
+            self.write(typed);
+        } else if self.typing {
             let (keys, redraw) = self.keys.tick();
             dirty |= redraw || !keys.is_empty();
             for key in keys {
@@ -1057,6 +1207,38 @@ impl Notes {
         // a key on its way down or back (drawn where its spring has it)
         dirty |= self.presses.moving();
         dirty
+    }
+
+    /// The settings have changed while another application was in front.
+    fn dress(&mut self) {
+        self.take_keyboard();
+        if let Some(synth) = &mut self.synth {
+            synth.dress();
+        }
+        self.stood = false;
+        self.relay();
+        self.scroll = self.scroll.min(self.most_scroll());
+        self.text_scroll = self.text_scroll.min(self.most_text_scroll());
+        if let (Some(_), Page::Edit(i)) = (self.pane.as_ref(), self.page) {
+            let shot = self.shot(i, false);
+            if let Some(pane) = self.pane.as_mut() {
+                pane.shot = shot;
+            }
+        }
+    }
+
+    /// The application came to the front, or left it: Synth plays only there.
+    fn in_front(&mut self, value: i32) {
+        match &mut self.synth {
+            Some(synth) if value == device::FOCUS_GAINED && self.typing => synth.show(),
+            Some(synth) if value == device::FOCUS_LOST => synth.leave(),
+            _ => {}
+        }
+    }
+
+    /// The keys of Synth are to be drawn again.
+    fn keys_changed(&self) -> bool {
+        self.typing && self.synth.as_ref().is_some_and(|synth| synth.next() <= Instant::now())
     }
 
     /// How long nothing needs doing. None: until something is touched. Zero while something
@@ -1074,7 +1256,11 @@ impl Notes {
         }
         let now = Instant::now();
         let notice = self.notice.as_ref().filter(|n| !n.leaving).map(|n| (n.since + NOTICE).saturating_duration_since(now));
-        let keys = self.keys.next_tick().filter(|_| self.typing).map(|at| at.saturating_duration_since(now));
+        let keys = match &self.synth {
+            Some(synth) => Some(synth.next()),
+            None => self.keys.next_tick(),
+        };
+        let keys = keys.filter(|_| self.typing).map(|at| at.saturating_duration_since(now));
         [notice, keys].into_iter().flatten().min()
     }
 
@@ -1105,7 +1291,43 @@ impl Notes {
                     self.keys.press(k, &mut self.search, SEARCH_MAX);
                 }
                 self.scroll = 0.0;
+                self.tell_synth();
             }
+        }
+    }
+
+    /// What a key of Synth types.
+    fn write(&mut self, typed: Option<Typed>) {
+        match typed {
+            Some(Typed::Letter(c)) => self.input(Key::Typed(c)),
+            Some(Typed::Space) => self.input(Key::Typed(' ')),
+            Some(Typed::Return) => self.input(Key::Go),
+            Some(Typed::Delete) => self.input(Key::Back),
+            // (it goes before the space that is there)
+            Some(Typed::FullStop) => {
+                self.input(Key::Back);
+                self.input(Key::Typed('.'));
+                self.input(Key::Typed(' '));
+            }
+            None => {}
+        }
+    }
+
+    /// Keys of a hardware keyboard, or a text that was pasted: that is written as it is, and in
+    /// silence.
+    fn hardware(&mut self, key: Key, pasted: bool) {
+        let typed = match key {
+            Key::Typed(' ') => Typed::Space,
+            Key::Typed(c) => Typed::Letter(c),
+            Key::Back => Typed::Delete,
+            _ => Typed::Return,
+        };
+        match self.synth.as_mut().filter(|_| !pasted) {
+            Some(synth) => {
+                let typed = synth.hardware(typed);
+                self.write(typed);
+            }
+            None => self.input(key),
         }
     }
 
@@ -1147,6 +1369,7 @@ impl Notes {
                     let clear = if studio_on() { x >= studio::X + studio::W - 48.0 } else { parts::search_clear_hit(x, layout::MARGIN, FULL) };
                     if !self.search.is_empty() && clear {
                         self.search.clear();
+                        self.tell_synth();
                     }
                     if !self.typing {
                         self.keys = Keyboard::with_action("search");
@@ -1195,8 +1418,14 @@ impl Notes {
             self.on_keys = false;
         }
         // a touch that begins on the keyboard is the keyboard's until it lifts
-        if self.typing && self.pane.is_none() && (self.on_keys || (kind == TOUCH_DOWN && py >= keyboard::TOP)) {
+        let keys_top = if self.synth.is_some() { synth::TOP } else { keyboard::TOP };
+        if self.typing && self.pane.is_none() && (self.on_keys || (kind == TOUCH_DOWN && py >= keys_top)) {
             self.on_keys = kind != TOUCH_UP;
+            if let Some(synth) = &mut self.synth {
+                let typed = synth.first_finger(kind, px, py);
+                self.write(typed);
+                return typed.is_some();
+            }
             let context = match self.page {
                 Page::Edit(i) => self.book.notes[i].2.clone(),
                 Page::List => self.search.clone(),
@@ -1351,8 +1580,20 @@ impl Notes {
         }
     }
 
+    /// One of several fingers: only the keys of Synth take them apart. True when the page needs
+    /// drawing.
+    fn finger(&mut self, e: &device::Event) -> bool {
+        let Some(synth) = self.synth.as_mut().filter(|_| self.typing && self.pane.is_none()) else { return false };
+        let typed = synth.finger(e.kind, e.code, e.x, e.y);
+        self.write(typed);
+        typed.is_some()
+    }
+
     /// The application left the front in the middle of something: let go of it.
     fn let_go(&mut self) {
+        if let Some(synth) = &mut self.synth {
+            synth.let_go();
+        }
         self.down = None;
         self.pressed = None;
         // (a key held as it went is at rest when the screen is seen again, not springing up)
@@ -1391,8 +1632,10 @@ fn main() {
     // a frame that is wanted before it is due waits for it: frames are drawn on the panel's
     // grid, once a frame, however fast the events come (perf-4's pattern)
     let mut pending: Option<Duration> = None;
+    // the page is to be drawn with the next frame
+    let mut owed = false;
     loop {
-        let mut next = match pending.or_else(|| notes.wait()) {
+        let mut next = match pending.take().or_else(|| notes.wait()) {
             Some(timeout) => match input.recv_timeout(timeout) {
                 Ok(e) => Some(e),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -1403,65 +1646,71 @@ fn main() {
                 Err(_) => return,
             },
         };
-        let mut dirty = notes.step() || pending.is_some();
-        pending = None;
+        owed |= notes.step();
+        // (the characters of a pasted text all have one time)
+        let mut typed_at = None;
         // handle everything that queued up, then draw once
         while let Some(e) = next {
+            let mut after = None;
             if e.kind == device::LIFECYCLE {
                 notes.let_go();
                 if e.focus_gained() {
                     // a setting of Appearance may have changed while another application was in front
                     if fp::refresh() {
-                        notes.relay();
-                        notes.scroll = notes.scroll.min(notes.most_scroll());
-                        notes.text_scroll = notes.text_scroll.min(notes.most_text_scroll());
-                        if let (Some(_), Page::Edit(i)) = (notes.pane.as_ref(), notes.page) {
-                            let shot = notes.shot(i, false);
-                            if let Some(pane) = notes.pane.as_mut() {
-                                pane.shot = shot;
-                            }
-                        }
+                        notes.dress();
                     }
-                    dirty = true;
+                    owed = true;
                 }
+                notes.in_front(e.value);
             } else if matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
                 notes.stamp = e.t_us;
-                dirty |= notes.touch(e.kind, e.x, e.y);
+                owed |= notes.touch(e.kind, e.x, e.y);
+            } else if matches!(e.kind, device::MT_DOWN | device::MT_MOVE | device::MT_UP) {
+                owed |= notes.finger(&e);
             } else if let Some(k) = keyboard::from_event(&e) {
                 if notes.typing {
-                    notes.input(k);
-                    dirty = true;
+                    if notes.synth.is_some() {
+                        after = input.recv_timeout(PASTED).ok();
+                    }
+                    let more = after.as_ref().is_some_and(|after| after.t_us == e.t_us && keyboard::from_event(after).is_some());
+                    notes.hardware(k, more || typed_at == Some(e.t_us));
+                    typed_at = Some(e.t_us);
+                    owed = true;
                 }
             }
-            next = input.try_recv().ok();
+            next = after.or_else(|| input.try_recv().ok());
         }
-        if dirty {
-            let due = violet::frame::due();
-            if !due.is_zero() {
-                pending = Some(due);
-                continue;
-            }
-            match notes.keyboard_damage() {
-                Some(r) => {
-                    let clip = cv.clip();
-                    cv.set_clip(r);
-                    notes.draw(&mut cv);
-                    cv.set_clip(clip);
-                    screen.show(&cv, r);
-                }
-                None => {
-                    notes.draw(&mut cv);
-                    screen.show_all(&cv);
-                }
-            }
+        if !owed && !notes.keys_changed() {
+            continue;
+        }
+        let due = violet::frame::due();
+        if !due.is_zero() {
+            pending = Some(due);
+            continue;
+        }
+        for part in notes.paint(&mut cv, std::mem::take(&mut owed)) {
+            screen.show(&cv, part);
         }
     }
+}
+
+/// So long the rest of a pasted text may take to come after its first character.
+const PASTED: Duration = Duration::from_millis(2);
+
+/// Draws a part of the screen and leaves the rest as it is.
+fn draw_within(cv: &mut Canvas, part: Rect, draw: impl FnOnce(&mut Canvas)) {
+    let clip = cv.clip();
+    cv.set_clip(part);
+    draw(cv);
+    cv.set_clip(clip);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard};
+    use synth_keyboard::layout::{tile_of, Act};
+    use synth_keyboard::look::{Look, GLASS};
     use violet::faceplate::look::{settings_from, wear};
 
     /// The look is one for the whole process: a test that wears one holds this meanwhile.
@@ -1676,6 +1925,245 @@ mod tests {
         notes.typing = true;
         notes.keys.stand();
         assert_eq!(notes.frame(true).key.3, fp::look().key);
+    }
+
+    /// Notes with the Synth keyboard and what is on the screen, drawn as the main loop does.
+    struct Played {
+        notes: Fresh,
+        screen: Canvas,
+        owed: bool,
+        /// Frames that were compared with a drawing of everything.
+        compared: usize,
+    }
+
+    impl Played {
+        fn note(name: &str, text: &str) -> Played {
+            let mut notes = fresh(name);
+            notes.open(0);
+            notes.pane = None;
+            notes.book.notes[0].2 = text.into();
+            notes.relay();
+            notes.typing = true;
+            notes.sync_keyboard();
+            notes.keys.stand();
+            let mut played = Played { notes, screen: Canvas::new(violet::W, violet::H), owed: true, compared: 0 };
+            played.frame();
+            played
+        }
+
+        fn text(&self) -> &str {
+            &self.notes.book.notes[0].2
+        }
+
+        /// One turn of the main loop. What it drew has to be what drawing everything gives.
+        fn frame(&mut self) -> Vec<Rect> {
+            self.owed |= self.notes.step();
+            let before = self.screen.px.to_vec();
+            let time = violet::frame::time();
+            let shown = self.notes.paint(&mut self.screen, std::mem::take(&mut self.owed));
+            let mut whole = Canvas::new(violet::W, violet::H);
+            self.notes.draw(&mut whole);
+            if time != violet::frame::time() {
+                // (it took so long that what moves has moved between the two)
+                return shown;
+            }
+            self.compared += 1;
+            let place = |at: usize| (at % violet::W, at / violet::W);
+            let differs = self.screen.px.iter().zip(&whole.px).position(|(a, b)| a != b);
+            assert_eq!(differs.map(place), None, "the screen is not what a whole drawing gives");
+            let is_shown = |(x, y): (usize, usize)| shown.iter().any(|part| (part.x0..part.x1).contains(&(x as i32)) && (part.y0..part.y1).contains(&(y as i32)));
+            let hidden = self.screen.px.iter().zip(&before).enumerate().find(|(at, (a, b))| a != b && !is_shown(place(*at)));
+            assert_eq!(hidden.map(|(at, _)| place(at)), None, "drawn, but not shown");
+            shown
+        }
+
+        /// Frames for a while.
+        fn go(&mut self, time: u64) {
+            let end = Instant::now() + Duration::from_millis(time);
+            while Instant::now() < end {
+                self.frame();
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+
+        fn finger(&mut self, kind: u16, slot: u16, act: Act) {
+            let part = Look::area(tile_of(act));
+            let e = device::Event { kind, code: slot, x: (part.x0 + part.x1) / 2, y: synth::TOP + (part.y0 + part.y1) / 2, value: 1, t_us: 0 };
+            self.owed |= self.notes.finger(&e);
+        }
+
+        fn tap(&mut self, act: Act) {
+            self.finger(device::MT_DOWN, 0, act);
+            self.go(30);
+            self.finger(device::MT_UP, 0, act);
+            self.go(10);
+        }
+
+        /// Nothing lives but the birds on the little screen.
+        fn rests(&mut self) -> bool {
+            let screen = Rect::new(GLASS.x0, synth::TOP + GLASS.y0, GLASS.x1, synth::TOP + GLASS.y1);
+            self.frame().iter().all(|part| part.intersect(screen) == *part)
+        }
+
+        fn touch(&mut self, kind: u16, x: f32, y: f32) {
+            self.owed |= self.notes.touch(kind, fp::px(x), fp::px(y));
+        }
+
+        /// How many pixels over the tray are as orange as a letter that is played.
+        fn hot(&self) -> usize {
+            self.screen.px[..synth::TOP as usize * violet::W].iter().filter(|c| (**c >> 16 & 0xFF) > (**c & 0xFF) + 150).count()
+        }
+    }
+
+    fn key(c: char) -> Act {
+        Act::Type { letter: c, capital: c.to_ascii_uppercase() }
+    }
+
+    #[test]
+    fn synth_is_there_only_when_it_is_chosen() {
+        let look = dressed(&[]);
+        let mut notes = fresh("standard");
+        notes.typing = true;
+        notes.sync_keyboard();
+        assert!(notes.synth.is_none(), "the standard keyboard is the one at first");
+        assert_eq!(keyboard_height(1.0), keyboard::HEIGHT);
+        drop(look);
+
+        let look = dressed(&[("keyboard", "synth")]);
+        notes.dress();
+        assert!(notes.synth.is_some(), "it was chosen while the field had the caret");
+        assert_eq!(page(1.0).2, H - synth::HEIGHT - 8.0 - layout::STACK_LG);
+        assert_eq!(fresh("reading").synth.is_none(), true, "nothing is made for one who only reads");
+        drop(look);
+
+        let _look = dressed(&[("keyboard", "standard")]);
+        notes.dress();
+        assert!(notes.synth.is_none());
+    }
+
+    /// Every frame is compared with a drawing of everything (`Played::frame`).
+    #[test]
+    fn what_is_typed_on_synth_is_in_the_note() {
+        for look in [&[("keyboard", "synth")][..], &[("keyboard", "synth"), ("appearance", "dark")]] {
+            let _look = dressed(look);
+            let mut played = Played::note("typed", "");
+            played.tap(key('h'));
+            played.tap(key('i'));
+            assert_eq!(played.text(), "Hi", "a sentence begins with a capital");
+            played.tap(Act::Space);
+            played.tap(Act::Space);
+            assert_eq!(played.text(), "Hi. ");
+            played.tap(Act::Return);
+            played.tap(key('o'));
+            assert_eq!(played.text(), "Hi. \nO");
+            played.tap(Act::Delete);
+            // two fingers at once, let go in the order they came
+            played.finger(device::MT_DOWN, 0, key('a'));
+            played.finger(device::MT_DOWN, 1, key('l'));
+            played.go(20);
+            played.finger(device::MT_UP, 0, key('a'));
+            played.finger(device::MT_UP, 1, key('l'));
+            played.tap(Act::Signs);
+            played.tap(key('q'));
+            assert_eq!(played.text(), "Hi. \nAl1");
+            played.go(400);
+            assert!(played.rests());
+        }
+    }
+
+    /// It rises and falls as the standard keyboard does, a note leaves with it, and the evening
+    /// comes while it stands.
+    #[test]
+    fn synth_moves_with_the_page() {
+        let look = dressed(&[("keyboard", "synth")]);
+        let mut played = Played::note("moves", "Some words");
+        played.touch(device::TOUCH_DOWN, parts::BACK.0 + 8.0, parts::BACK.1 + 8.0);
+        played.go(30);
+        played.touch(device::TOUCH_UP, parts::BACK.0 + 8.0, parts::BACK.1 + 8.0);
+        assert!(!played.notes.typing);
+        played.go(700);
+        assert!(matches!(played.notes.page, Page::List) && played.notes.pane.is_none());
+        // the field of the list: there are no sentences in it
+        let search = frame(0.0, key_height(0.0)).search + 20.0;
+        played.touch(device::TOUCH_DOWN, 100.0, search);
+        played.go(30);
+        played.touch(device::TOUCH_UP, 100.0, search);
+        assert!(played.notes.typing);
+        played.go(700);
+        played.tap(key('r'));
+        played.tap(key('a'));
+        assert_eq!((played.notes.search.as_str(), played.notes.bars().len()), ("ra", 1));
+        drop(look);
+
+        let _look = dressed(&[("keyboard", "synth"), ("appearance", "dark")]);
+        played.notes.dress();
+        played.owed = true;
+        played.go(1200);
+        assert!(played.rests());
+        played.tap(Act::Return);
+        played.go(700);
+        assert!(!played.notes.typing);
+        assert!(played.compared > 100, "{}", played.compared);
+    }
+
+    #[test]
+    fn a_held_delete_goes_on_until_the_finger_lifts() {
+        let _look = dressed(&[("keyboard", "synth")]);
+        let mut played = Played::note("held", "one two three four");
+        played.finger(device::MT_DOWN, 0, Act::Delete);
+        played.go(900);
+        let left = played.text().len();
+        assert!(left < 14, "{:?}", played.text());
+        played.notes.let_go();
+        played.go(300);
+        assert_eq!(played.text().len(), left, "nor does it when the application lost the finger");
+    }
+
+    #[test]
+    fn letters_are_lit_and_kept_in_view_while_they_are_played() {
+        let _look = dressed(&[("keyboard", "synth")]);
+        // more than fits over the keyboard: the caret is at the end, the first letters are out of view
+        let mut played = Played::note("played", &"Hello there\n".repeat(40));
+        let end = played.notes.most_text_scroll();
+        played.notes.text_scroll = end;
+        played.owed = true;
+        played.go(20);
+        // (the caret has such a colour too)
+        let caret = played.hot();
+        assert!(end > 0.0 && played.notes.synth.as_ref().unwrap().lit().is_empty());
+        played.tap(Act::Play);
+        let mut lit = 0;
+        for _ in 0..60 {
+            played.go(16);
+            lit = lit.max(played.hot());
+        }
+        assert!(lit > caret + 10, "a letter has the colour: {lit}, {caret}");
+        assert_eq!(played.notes.text_scroll, 0.0, "the first line is in view");
+        // while it plays only the lines with those letters are drawn, not the page
+        let parts = (0..40).flat_map(|_| { played.go(5); played.frame() }).filter(|part| part.y0 < synth::TOP);
+        let high = fp::px(fp::t().heading.line) + 2;
+        assert!(parts.into_iter().all(|part| part.y1 - part.y0 <= high));
+        played.tap(Act::Stop);
+        played.go(700);
+        assert!(played.hot() == 0 && played.rests());
+    }
+
+    #[test]
+    fn a_hardware_keyboard_plays_and_a_pasted_text_stays_as_it_is() {
+        let _look = dressed(&[("keyboard", "synth")]);
+        let mut played = Played::note("hardware", "");
+        for c in "so it is".chars() {
+            played.notes.hardware(Key::Typed(c), false);
+        }
+        assert_eq!(played.text(), "So it is");
+        played.notes.hardware(Key::Go, false);
+        for c in "ls -la  | wc".chars() {
+            played.notes.hardware(Key::Typed(c), true);
+        }
+        played.notes.hardware(Key::Back, false);
+        assert_eq!(played.text(), "So it is\nls -la  | w");
+        played.owed = true;
+        played.go(200);
     }
 
     #[test]

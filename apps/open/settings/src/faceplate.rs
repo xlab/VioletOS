@@ -94,6 +94,7 @@ pub enum Page {
     Home,
     Agent,
     Display,
+    Keyboard,
     Sound,
     Battery,
     Link,
@@ -125,7 +126,7 @@ pub enum Page {
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
 /// pages handset.js adds: its own pages keep the place of the ones they replace).
-const PAGES: [Page; 22] = [
+const PAGES: [Page; 23] = [
     Page::Type,
     Page::Spacing,
     Page::Bluetooth,
@@ -139,6 +140,7 @@ const PAGES: [Page; 22] = [
     Page::Look,
     Page::Colours,
     Page::Home,
+    Page::Keyboard,
     Page::Sound,
     Page::Battery,
     Page::Privacy,
@@ -335,6 +337,7 @@ fn title(page: Page) -> &'static str {
         Page::Home => "Home screen",
         Page::Agent => "Agent",
         Page::Display => "Display",
+        Page::Keyboard => "Keyboard",
         Page::Sound => "Sound and touch",
         Page::Battery => "Battery",
         Page::Link => "Phone Link",
@@ -603,6 +606,16 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
             Part::Themes { label: "Theme" },
         ],
+        Page::Keyboard => vec![
+            Part::Rows {
+                label: None,
+                rows: options("keyboard").iter().map(|&which| {
+                    (Row::new(capital(which)).trail(Trail::Check(s.is("keyboard", which))), Act::Set("keyboard", which.into()))
+                }).collect(),
+                lamps: Vec::new(),
+            },
+            Part::Note("Synth plays what you type. For now it works in Notes."),
+        ],
         // settings.js `sound`: the volume, touch signals and reduced motion. "Key click" is left
         // out: the system's click is played by the one sound service and would stop a sound
         // that is playing.
@@ -808,6 +821,7 @@ fn root_rest(st: &Status) -> Vec<Part> {
                 (!studio::on()).then(|| nav("Colours", "contrast", preset_name(s), Act::Open(Page::Colours))),
                 Some(nav("Display", "sun", String::new(), Act::Open(Page::Display))),
                 Some(nav("Home screen", "home", s.get("home").into(), Act::Open(Page::Home))),
+                Some(nav("Keyboard", "keys", capital(s.get("keyboard")), Act::Open(Page::Keyboard))),
                 Some(nav("Sound and touch", "volume", String::new(), Act::Open(Page::Sound))),
             ]
             .into_iter()
@@ -3488,6 +3502,7 @@ mod tests {
             (Page::Display, &["appearance", "theme"]),
             (Page::Home, &["home", "searchBar", "topEdge", "dots", "join", "icons", "motion", "searchMove"]),
             (Page::Agent, &["agentSpeakMac", "agentLook", "edgeRows"]),
+            (Page::Keyboard, &["keyboard"]),
             (Page::Sound, &["haptics", "reduce"]),
         ];
         for (at, keys) in table {
@@ -3524,11 +3539,12 @@ mod tests {
         assert_eq!(row_labels(&root[1]), ["Agent", "Applications"]);
         let Part::Rows { rows, .. } = &root[1] else { panic!() };
         assert_eq!(rows[0].0.value.as_deref(), Some("On"));
-        assert_eq!(row_labels(&root[2]), ["Look", "Colours", "Display", "Home screen", "Sound and touch"]);
+        assert_eq!(row_labels(&root[2]), ["Look", "Colours", "Display", "Home screen", "Keyboard", "Sound and touch"]);
         let Part::Rows { rows, .. } = &root[2] else { panic!() };
         let acts: Vec<&Act> = rows.iter().map(|(_, a)| a).collect();
-        assert_eq!(acts, [&Act::Open(Page::Look), &Act::Open(Page::Colours), &Act::Open(Page::Display), &Act::Open(Page::Home), &Act::Open(Page::Sound)]);
+        assert_eq!(acts, [&Act::Open(Page::Look), &Act::Open(Page::Colours), &Act::Open(Page::Display), &Act::Open(Page::Home), &Act::Open(Page::Keyboard), &Act::Open(Page::Sound)]);
         assert_eq!(rows[3].0.value.as_deref(), Some("bento"));
+        assert_eq!(rows[4].0.value.as_deref(), Some("Standard"));
     }
 
     /// Where a finger in the list lands on row `i` of part `n` that does what `want` asks: the
@@ -3715,6 +3731,30 @@ mod tests {
         touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, y);
         touch_at(&mut menu, &st, TOUCH_UP, 300.0, y);
         assert!(fp::look().is("haptics", "on"), "and on again");
+        look::wear(Settings::default());
+    }
+
+    /// The standard keyboard until Synth is chosen: a touch on its row sets it at once.
+    #[test]
+    fn the_keyboard_is_chosen_on_its_page() {
+        let _held = look::hold_worn();
+        for studio in [false, true] {
+            look::wear(if studio { look::settings_from(&[("form", "studio")]) } else { Settings::default() });
+            let st = Status::default();
+            let checks = |menu: &Menu| match &menu.parts(&st)[0] {
+                Part::Rows { rows, .. } => rows.iter().map(|(row, _)| (row.label.clone(), row.trail == Trail::Check(true))).collect::<Vec<_>>(),
+                _ => panic!("the choices first"),
+            };
+            let mut menu = Menu::new();
+            menu.open("keyboard");
+            assert_eq!(checks(&menu), [("Standard".into(), true), ("Synth".into(), false)]);
+            let (_, _, y) = row_middle(&menu, &st, |_, _, act| *act == Act::Set("keyboard", "synth".into()));
+            use violet::device::{TOUCH_DOWN, TOUCH_UP};
+            touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
+            touch_at(&mut menu, &st, TOUCH_UP, 100.0, y);
+            assert!(fp::look().is("keyboard", "synth"));
+            assert_eq!(checks(&menu), [("Standard".into(), false), ("Synth".into(), true)]);
+        }
         look::wear(Settings::default());
     }
 
@@ -4541,9 +4581,11 @@ mod tests {
         assert!(parts::back_hit(100.0 / fp::SCALE, 113.0 / fp::SCALE));
         assert!(matches!(menu.hit(&st, 180.0, 388.0 / fp::SCALE), Some((_, _, Act::System(Section::Wifi)))));
         assert!(matches!(menu.hit(&st, 180.0, 1014.0 / fp::SCALE), Some((_, _, Act::Open(Page::Apps)))));
+        // (home_grid.py drags the page up by 1068 for the rows below the screen)
         let (_, max_root) = menu.range(&st);
-        menu.stack.last_mut().unwrap().1 = max_root;
-        assert!(matches!(menu.hit(&st, 180.0, (2166.0 - 1068.0) / fp::SCALE), Some((_, _, Act::Open(Page::Time)))));
+        assert!(max_root * fp::SCALE >= 1068.0);
+        menu.stack.last_mut().unwrap().1 = 1068.0 / fp::SCALE;
+        assert!(matches!(menu.hit(&st, 180.0, (2272.0 - 1068.0) / fp::SCALE), Some((_, _, Act::Open(Page::Time)))));
         menu.open("time");
         let (_, max_time) = menu.range(&st);
         menu.stack.last_mut().unwrap().1 = max_time;
